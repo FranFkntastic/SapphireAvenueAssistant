@@ -145,12 +145,12 @@ public sealed class RelayStoreTests
             now.AddSeconds(12));
 
         Assert.True(accepted.NodeActive);
-        Assert.True(accepted.LeaderAuthorized);
+        Assert.True(accepted.Authorized);
         Assert.True(accepted.Inserted);
-        Assert.False(rejectedStandby.LeaderAuthorized);
-        Assert.False(rejectedInstance.LeaderAuthorized);
-        Assert.False(rejectedExpiredLeader.LeaderAuthorized);
-        Assert.True(acceptedReplacement.LeaderAuthorized);
+        Assert.False(rejectedStandby.Authorized);
+        Assert.False(rejectedInstance.Authorized);
+        Assert.False(rejectedExpiredLeader.Authorized);
+        Assert.True(acceptedReplacement.Authorized);
         Assert.True(acceptedReplacement.Inserted);
         Assert.Null(await fixture.Store.GetPublicationStateAsync("standby:rejected"));
         Assert.Null(await fixture.Store.GetPublicationStateAsync("instance:rejected"));

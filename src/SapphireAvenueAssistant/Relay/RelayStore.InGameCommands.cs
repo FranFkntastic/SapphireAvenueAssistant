@@ -5,9 +5,9 @@ using System.Text;
 namespace SapphireAvenueAssistant.Relay;
 
 // In-game "!sadb" commands and say-a-code character linking. Commands are recognized only on
-// an observation already accepted under the leader lease, inside the same transaction that
-// inserts it, and every observation records exactly one durable command outcome, so a retried
-// or replayed observation never executes twice.
+// a newly accepted, deduplicated observation, inside the same transaction that inserts it, and
+// every observation records exactly one durable command outcome, so a retried, replayed, or
+// second-relay report of the same line never executes twice.
 public sealed partial class RelayStore
 {
     private const string LinkCodeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";

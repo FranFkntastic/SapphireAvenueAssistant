@@ -27,11 +27,12 @@ A successful response returns an internal `nodeId` and a 256-bit base64url `acce
   "canSendToGame": true,
   "characterName": "Mega Phone",
   "homeWorldId": 40,
-  "homeWorldName": "Sargatanas"
+  "homeWorldName": "Sargatanas",
+  "cwlsName": "Example Linkshell"
 }
 ```
 
-The response contains `role`, `isPreferred`, `epoch`, and `expiresAtUtc`. Character/world is display context only; the bearer and current lease remain authoritative. A second active node reporting the same normalized character name and home-world ID receives `409`, is revoked, and cannot claim, complete, or publish observations. Missing transient game context preserves the last reported identity. `canSendToGame` must reflect the current node's Discord-to-game direction, login state, and exact CWLS eligibility; an ineligible leader releases and fences its lease. During a rolling upgrade, a legacy client that omits modern heartbeat fields is temporarily eligible only while `Relay.AllowLegacyHeartbeatWithoutCapability` is enabled. Disable that compatibility switch after every node has upgraded. Heartbeat well before expiry. Only a `leader` may claim Discord-to-game lines; a new leader receives a larger epoch after the old lease expires, and the previous epoch is permanently fenced. A configured preferred node gets the next available lease but never preempts a live leader.
+The response contains `role`, `isPreferred`, `epoch`, and `expiresAtUtc`. Character/world is display context only; the bearer and current lease remain authoritative. A second active node reporting the same normalized character name and home-world ID receives `409`, is revoked, and cannot claim, complete, or publish observations. Missing transient game context preserves the last reported identity. `canSendToGame` must reflect the current node's Discord-to-game direction, login state, and exact CWLS eligibility. A leader that reports it can't send keeps its lease and epoch for a fixed 8 seconds, then releases and fences it. `cwlsName` is optional: send the exact name of the CWLS the node is watching for game-to-Discord reporting, or omit it when it isn't watching one. The community CWLS is the name the current leader reports, or the last name a leader reported. During a rolling upgrade, a legacy client that omits modern heartbeat fields is temporarily eligible only while `Relay.AllowLegacyHeartbeatWithoutCapability` is enabled. Disable that compatibility switch after every node has upgraded. Heartbeat well before expiry. Only a `leader` may claim Discord-to-game lines; a new leader receives a larger epoch after the old lease expires, and the previous epoch is permanently fenced. A configured preferred node gets the next available lease but never preempts a live leader.
 
 ## Discord to game
 
@@ -73,10 +74,15 @@ Valid outcomes are `sent`, `notSent`, and `ambiguous`. Use `notSent` only when t
   "senderName": "Example Person",
   "senderWorld": "Balmung",
   "content": "Hello from the CWLS.",
-  "observedAtUtc": "2026-08-02T12:00:00Z"
+  "observedAtUtc": "2026-08-02T12:00:00Z",
+  "cwlsName": "Example Linkshell"
 }
 ```
 
-Only the current relay leader may report observations. The coordinator transactionally verifies the authenticated node, runtime instance, epoch, and unexpired lease before inserting anything; standby, observer, expired, and superseded submissions return `409` and are discarded rather than retained for later replay. Repeating an observation ID from the same current leader is accepted as a duplicate and creates no second Discord publication.
+Any identified, paired node whose heartbeat `cwlsName` equals the community CWLS may report every line it sees, whatever its role or epoch; `instanceId` and `epoch` are the node's current values (`epoch` may be `0`). The optional per-line `cwlsName` is the CWLS the line was captured from and must also match. A node whose heartbeat carries no `cwlsName` is treated as an older client and may report only while it holds the current unexpired lease, as before.
+
+The coordinator decides when two reports are the same line: same normalized sender name and content, a compatible home world, and game timestamps within 10 seconds. The first report wins. A node's own reports never match each other, so one person quickly repeating the same line is never collapsed. Slot numbers and observation IDs are per client and are never compared across nodes, but repeating an observation ID from the same node is always an idempotent duplicate. A line from the reporting node's own character without a world gets that node's heartbeat home world. A line starting `[Discord · ` from any paired relay character is never published.
+
+Responses: `200` with `accepted: true` (and `duplicate`) means the line is recorded; `200` with `ignored: "too-old"` means it was observed more than 15 minutes before it arrived and is never published. Either way the node should drop it. `409` (`retryable: true`) means keep the line and offer it again later, for example before any leader has reported the community CWLS. `422` (`retryable: false`) means the node is watching a different CWLS; drop the line. Lines observed before the relay channel was last changed from Discord are never published, so a new channel doesn't receive history meant for the old one. A line published more than 30 seconds after it was observed leads with its original in-game time.
 
 Discord publication always suppresses mentions. A confirmed rate-limit rejection may retry, but a timeout, connection failure, server error, or success without a returned Discord message ID becomes reconciliation-required instead of risking a duplicate channel post.

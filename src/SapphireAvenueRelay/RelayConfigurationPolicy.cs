@@ -21,24 +21,6 @@ internal sealed record RelaySendEligibility(
 
 internal static class RelayConfigurationPolicy
 {
-    public static bool MayReportObservation(
-        string role,
-        DateTimeOffset? leaseExpiresAtUtc,
-        DateTimeOffset now) =>
-        string.Equals(role, "leader", StringComparison.OrdinalIgnoreCase) &&
-        leaseExpiresAtUtc > now;
-
-    public static bool MaySubmitObservation(
-        ObservationEnvelope observation,
-        string runtimeInstanceId,
-        long currentEpoch,
-        string role,
-        DateTimeOffset? leaseExpiresAtUtc,
-        DateTimeOffset now) =>
-        MayReportObservation(role, leaseExpiresAtUtc, now) &&
-        string.Equals(observation.InstanceId, runtimeInstanceId, StringComparison.Ordinal) &&
-        observation.Epoch == currentEpoch;
-
     public static string? NormalizePairingCode(string? value) =>
         RelayConnectionBootstrap.NormalizePairingCode(value);
 
