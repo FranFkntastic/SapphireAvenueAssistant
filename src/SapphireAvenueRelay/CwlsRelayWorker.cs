@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.Http;
 using Dalamud.Game.Chat;
 using Dalamud.Game.Text.SeStringHandling.Payloads;
@@ -7,6 +8,7 @@ using Dalamud.Utility;
 using ECommons.Automation;
 using Franthropy.Dalamud.AgentBridge;
 using Franthropy.Dalamud.Persistence;
+using Lumina.Text.ReadOnly;
 using SapphireAvenue.BridgeProtocol;
 
 namespace SapphireAvenueRelay;
@@ -14,6 +16,16 @@ namespace SapphireAvenueRelay;
 internal sealed class CwlsRelayWorker : IDisposable
 {
     private const int MaximumOutboxItems = 512;
+    // Chat history the relay reads back on start, or after any stretch it couldn't capture live.
+    // The coordinator never publishes lines older than this.
+    private static readonly TimeSpan BackfillWindow = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan CoveragePersistInterval = TimeSpan.FromSeconds(30);
+    // Backfill ranges come from this PC's clock while chat lines carry whole-second game
+    // timestamps, so both ends are widened by this much. Re-reading a line is harmless: it derives
+    // the same ID, which the outbox and the coordinator both treat as one report.
+    private static readonly TimeSpan BackfillEdgePadding = TimeSpan.FromSeconds(60);
+    // Bounds how long one cycle spends reporting a backlog, so game-bound sends aren't starved.
+    private static readonly TimeSpan ObservationFlushBudget = TimeSpan.FromSeconds(3);
     private readonly object gate = new();
     private readonly SemaphoreSlim sendGate = new(1, 1);
     private readonly IDalamudPluginInterface pluginInterface;
@@ -46,6 +58,19 @@ internal sealed class CwlsRelayWorker : IDisposable
     // The protected credential Windows refused to decrypt. Any new pairing stores a
     // different value, which re-arms the worker without extra bookkeeping.
     private string? unreadableProtectedToken;
+    // Live-capture coverage. While capture is active every configured-CWLS line is captured as it
+    // arrives, whatever this node's role; backfill reads only the stretches outside coverage.
+    private DateTimeOffset? captureActiveSinceUtc;
+    private DateTimeOffset? coveredUntilUtc;
+    private string? coveredCwlsName;
+    private DateTimeOffset lastCoveragePersistUtc;
+    private BackfillRange? pendingBackfill;
+    // Set when the configured slot is seen holding a different linkshell. The slot's older chat-log
+    // history may then belong to that other linkshell, so once the configured one is back,
+    // backfill never reaches before that moment (backfillFloor).
+    private bool slotHeldOtherCwls;
+    private (int Slot, string CwlsName, DateTimeOffset FromUtc)? backfillFloor;
+    private readonly Dictionary<string, (int Count, long Timestamp)> liveOrdinals = new(StringComparer.Ordinal);
 
     public CwlsRelayWorker(
         IDalamudPluginInterface pluginInterface,
@@ -65,7 +90,12 @@ internal sealed class CwlsRelayWorker : IDisposable
         this.log = log;
         coordinator = new RelayCoordinatorClient(configuration);
         outboxPath = Path.Combine(pluginInterface.GetPluginConfigDirectory(), "observations.json");
-        observations = LoadOutbox();
+        var outbox = LoadOutbox();
+        observations = outbox.Items;
+        coveredUntilUtc = outbox.CoveredUntilUtc;
+        coveredCwlsName = outbox.CoveredCwlsName;
+        if (coveredUntilUtc is null && File.Exists(outboxPath))
+            AdoptPreCoverageOutboxUnsafe();
         chatGui.ChatMessage += OnChatMessage;
         loop = Task.Run(() => RunAsync(cancellation.Token));
     }
@@ -167,6 +197,7 @@ internal sealed class CwlsRelayWorker : IDisposable
         {
             configuration.CwlsSlot = selection.Slot;
             configuration.ExpectedCwlsName = selection.Name;
+            slotHeldOtherCwls = false;
             lastError = null;
             configuration.Save(pluginInterface);
         }
@@ -289,33 +320,49 @@ internal sealed class CwlsRelayWorker : IDisposable
     {
         while (!cancellationToken.IsCancellationRequested)
         {
+            var moreObservations = false;
             try
             {
                 if (!RelayConfigurationPolicy.IsCoordinatorConfigured(configuration))
                 {
+                    MarkCaptureInactive();
                     SetDisconnected("Relay coordinator is not configured.");
                 }
                 else if (HasIdentityConflict())
                 {
                     // The coordinator revoked this credential. A new pairing is required;
                     // retrying would only hammer a permanently fenced identity.
+                    MarkCaptureInactive();
                 }
                 else if (HasUnreadableCredential())
                 {
                     // Windows cannot decrypt the saved credential. Like a revoked pairing,
                     // only a new pairing can fix it, so stay idle instead of failing every cycle.
+                    MarkCaptureInactive();
                 }
                 else
                 {
                     var cycle = await framework.RunOnTick(
-                        () => new RelayCycleContext(
-                            GetEligibility(requireDirection: true),
-                            ReadGameIdentity(objectTable.LocalPlayer)),
+                        () =>
+                        {
+                            var slots = CwlsStateReader.ReadSlots();
+                            return new RelayCycleContext(
+                                EvaluateLocalSendEligibility(requireDirection: true, slots),
+                                ReadGameIdentity(objectTable.LocalPlayer),
+                                ReadCaptureCwlsName(slots),
+                                configuration.CwlsSlot,
+                                slots.FirstOrDefault(value => value.Slot == configuration.CwlsSlot)?.Name);
+                        },
                         cancellationToken: cancellationToken).ConfigureAwait(false);
+                    // Capture and backfill don't depend on the coordinator: lines wait in the
+                    // persistent outbox through any outage.
+                    UpdateCaptureCoverage(cycle.CaptureCwlsName, cycle.ConfiguredSlot, cycle.ConfiguredSlotName, DateTimeOffset.UtcNow);
+                    await BackfillIfPendingAsync(cancellationToken).ConfigureAwait(false);
                     var heartbeat = await coordinator.HeartbeatAsync(
                         runtimeInstanceId,
                         cycle.SendEligibility.Allowed,
                         cycle.Identity,
+                        cycle.CaptureCwlsName,
                         cancellationToken).ConfigureAwait(false);
                     lock (gate)
                     {
@@ -329,7 +376,7 @@ internal sealed class CwlsRelayWorker : IDisposable
                             lastError = cycle.SendEligibility.Reason;
                     }
 
-                    await FlushObservationsAsync(cancellationToken).ConfigureAwait(false);
+                    moreObservations = await FlushObservationsAsync(cancellationToken).ConfigureAwait(false);
                     if (configuration.DiscordToGameEnabled &&
                         cycle.SendEligibility.Allowed &&
                         string.Equals(heartbeat.Role, "leader", StringComparison.OrdinalIgnoreCase))
@@ -374,42 +421,66 @@ internal sealed class CwlsRelayWorker : IDisposable
                 log.Warning(exception, "Sapphire relay cycle failed closed.");
             }
 
-            try { await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken).ConfigureAwait(false); }
+            var delay = moreObservations ? TimeSpan.FromMilliseconds(250) : TimeSpan.FromSeconds(3);
+            try { await Task.Delay(delay, cancellationToken).ConfigureAwait(false); }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
         }
     }
 
-    private async Task FlushObservationsAsync(CancellationToken cancellationToken)
+    // Reports every queued line, whatever this node's role or epoch: being leader governs only
+    // game-bound sends. A line leaves the outbox only once the coordinator accepts it (or calls
+    // it a duplicate or too old) or permanently refuses it. Returns true when a backlog remains.
+    private async Task<bool> FlushObservationsAsync(CancellationToken cancellationToken)
     {
-        while (configuration.ObserveToDiscordEnabled)
+        var budget = Stopwatch.StartNew();
+        var refused = 0;
+        try
         {
-            ObservationEnvelope? observation;
-            bool mayReport;
-            lock (gate)
+            while (configuration.ObserveToDiscordEnabled)
             {
-                observation = observations.FirstOrDefault();
-                mayReport = observation is not null && RelayConfigurationPolicy.MaySubmitObservation(
+                if (budget.Elapsed >= ObservationFlushBudget)
+                    return true;
+
+                ObservationEnvelope? observation;
+                lock (gate)
+                    observation = observations.FirstOrDefault();
+                if (observation is null)
+                    return false;
+
+                var submission = await coordinator.PostObservationAsync(
                     observation,
                     runtimeInstanceId,
-                    epoch,
-                    role,
-                    leaseExpiresAtUtc,
-                    DateTimeOffset.UtcNow);
-            }
-            if (observation is null)
-                return;
-
-            if (mayReport)
-            {
-                await coordinator.PostObservationAsync(observation, cancellationToken).ConfigureAwait(false);
-            }
-            lock (gate)
-            {
-                if (observations.Count > 0 && observations[0].ObservationId == observation.ObservationId)
+                    cancellationToken).ConfigureAwait(false);
+                if (submission == ObservationSubmission.Retry)
                 {
-                    observations.RemoveAt(0);
-                    TryPersistOutbox();
+                    lock (gate)
+                        lastError = "The coordinator isn't accepting this relay's CWLS lines yet; they're kept and retried.";
+                    return false;
                 }
+
+                if (submission == ObservationSubmission.Refused)
+                    refused++;
+
+                lock (gate)
+                {
+                    var index = observations.FindIndex(item => item.ObservationId == observation.ObservationId);
+                    if (index >= 0)
+                    {
+                        observations.RemoveAt(index);
+                        TryPersistOutbox();
+                    }
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            if (refused > 0)
+            {
+                log.Warning(
+                    "The coordinator permanently refused {Count} CWLS line(s) from this relay (for example because it is watching a different CWLS than the community's).",
+                    refused);
             }
         }
     }
@@ -570,15 +641,8 @@ internal sealed class CwlsRelayWorker : IDisposable
             return;
 
         var actualName = CwlsStateReader.ReadSlots().FirstOrDefault(value => value.Slot == slot.Value)?.Name;
-
-        var senderBytes = chatMessage.OriginalSender.Data.ToArray();
-        var messageBytes = chatMessage.OriginalMessage.Data.ToArray();
-        var senderString = chatMessage.OriginalSender.ToDalamudString();
-        var player = senderString.Payloads.OfType<PlayerPayload>().FirstOrDefault();
-        var senderName = CwlsChannels.Normalize(player?.PlayerName ?? senderString.TextValue, 128) ?? "Unknown";
-        var senderWorld = CwlsChannels.Normalize(player?.World.ValueNullable?.Name.ToString(), 64);
-        var content = CwlsChannels.Normalize(chatMessage.OriginalMessage.ExtractText(), 500);
-        if (content is null)
+        var line = ParseChatLine(chatMessage.OriginalSender, chatMessage.OriginalMessage);
+        if (line is null)
             return;
 
         TaskCompletionSource<bool>? echo = null;
@@ -587,20 +651,28 @@ internal sealed class CwlsRelayWorker : IDisposable
             if (pendingEcho is not null &&
                 pendingEchoSlot == slot.Value &&
                 string.Equals(pendingEchoCwlsName, actualName, StringComparison.Ordinal) &&
-                string.Equals(pendingEchoText, content, StringComparison.Ordinal) &&
-                IsLocalPlayer(senderName))
+                string.Equals(pendingEchoText, line.Content, StringComparison.Ordinal) &&
+                IsLocalPlayer(line.SenderName))
             {
                 echo = pendingEcho;
             }
 
-            var mayReport = configuration.ObserveToDiscordEnabled &&
+            // Every relay watching the configured CWLS captures every line, whatever its role or
+            // epoch; the coordinator decides which reports are the same line.
+            var isConfiguredSlot = configuration.ObserveToDiscordEnabled &&
                 slot.Value == configuration.CwlsSlot &&
-                IsExactSlotMatch(actualName) &&
-                RelayConfigurationPolicy.MayReportObservation(
-                    role,
-                    leaseExpiresAtUtc,
-                    DateTimeOffset.UtcNow);
-            if (mayReport && echo is not null && pendingEchoSuppressesObservation)
+                MayCaptureUnsafe();
+            var mayCapture = isConfiguredSlot && IsExactSlotMatch(actualName);
+            if (isConfiguredSlot && !mayCapture)
+            {
+                // The configured slot's name didn't read as the expected CWLS for this line (a
+                // transient read, or a reshuffled slot). Capture is no longer known complete, so
+                // the gap is read back from the chat log once the slot matches again.
+                captureActiveSinceUtc = null;
+                NoteConfiguredSlotNameUnsafe(slot.Value, actualName);
+            }
+
+            if (mayCapture && echo is not null && pendingEchoSuppressesObservation)
             {
                 // The confirmed echo of a coordinator send is not an ordinary observation: the
                 // coordinator renders the confirmation itself (or only reacts, for channel
@@ -608,29 +680,36 @@ internal sealed class CwlsRelayWorker : IDisposable
                 // the coordinator this echo would otherwise have been published.
                 suppressedEchoSlot = slot.Value;
             }
-            else if (mayReport)
+            else if (mayCapture)
             {
-                var observedAt = chatMessage.Timestamp > 0
-                    ? DateTimeOffset.FromUnixTimeSeconds(chatMessage.Timestamp)
-                    : DateTimeOffset.UtcNow;
+                var now = DateTimeOffset.UtcNow;
+                if (captureActiveSinceUtc is null)
+                    BeginCaptureUnsafe(actualName!, now);
+
+                long timestamp = chatMessage.Timestamp > 0 ? chatMessage.Timestamp : now.ToUnixTimeSeconds();
+                var ordinal = NextLiveOrdinalUnsafe(timestamp, line.SenderName, line.Content);
                 var observation = new ObservationEnvelope(
-                    CwlsChannels.ObservationId(slot.Value, chatMessage.Timestamp, senderBytes, messageBytes),
+                    CwlsChannels.ObservationId(timestamp, line.SenderName, line.Content, ordinal),
                     slot.Value,
-                    senderName,
-                    senderWorld,
-                    content,
-                    observedAt,
+                    line.SenderName,
+                    line.SenderWorld,
+                    line.Content,
+                    DateTimeOffset.FromUnixTimeSeconds(timestamp),
                     runtimeInstanceId,
-                    epoch);
+                    epoch,
+                    actualName);
                 if (observations.All(item => item.ObservationId != observation.ObservationId))
                 {
                     if (observations.Count >= MaximumOutboxItems)
                     {
+                        // Capture stops being complete here; once the outbox drains, the gap is
+                        // backfilled from the chat log instead of being lost.
+                        captureActiveSinceUtc = null;
                         lastError = "Observation outbox is full; relay capture is paused rather than discarding older lines.";
                     }
                     else
                     {
-                        observations.Add(observation);
+                        InsertObservationUnsafe(observation);
                         TryPersistOutbox();
                     }
                 }
@@ -638,6 +717,245 @@ internal sealed class CwlsRelayWorker : IDisposable
         }
 
         echo?.TrySetResult(true);
+    }
+
+    private static ParsedChatLine? ParseChatLine(ReadOnlySeString sender, ReadOnlySeString message)
+    {
+        var senderString = sender.ToDalamudString();
+        var player = senderString.Payloads.OfType<PlayerPayload>().FirstOrDefault();
+        var senderName = CwlsChannels.Normalize(player?.PlayerName ?? senderString.TextValue, 128) ?? "Unknown";
+        var senderWorld = CwlsChannels.Normalize(player?.World.ValueNullable?.Name.ToString(), 64);
+        var content = CwlsChannels.Normalize(message.ExtractText(), 500);
+        return content is null ? null : new ParsedChatLine(senderName, senderWorld, content);
+    }
+
+    // Framework thread. The exact CWLS this installation is capturing, or null when it isn't.
+    private string? ReadCaptureCwlsName(IReadOnlyList<CwlsSlotSnapshot> slots)
+    {
+        if (!configuration.ObserveToDiscordEnabled || !clientState.IsLoggedIn)
+            return null;
+        var actualName = slots.FirstOrDefault(value => value.Slot == configuration.CwlsSlot)?.Name;
+        return IsExactSlotMatch(actualName) ? actualName : null;
+    }
+
+    // An unreadable slot name says nothing; a readable different one means the slot was reshuffled.
+    private void NoteConfiguredSlotNameUnsafe(int slot, string? actualName)
+    {
+        if (slot == configuration.CwlsSlot && !string.IsNullOrWhiteSpace(actualName) && !IsExactSlotMatch(actualName))
+            slotHeldOtherCwls = true;
+    }
+
+    private bool MayCaptureUnsafe() =>
+        !identityConflictDetected &&
+        !(unreadableProtectedToken is not null &&
+          string.Equals(unreadableProtectedToken, configuration.RelayProtectedAccessToken, StringComparison.Ordinal)) &&
+        RelayConfigurationPolicy.IsCoordinatorConfigured(configuration);
+
+    private void UpdateCaptureCoverage(
+        string? captureCwlsName,
+        int configuredSlot,
+        string? configuredSlotName,
+        DateTimeOffset now)
+    {
+        lock (gate)
+        {
+            if (configuration.ObserveToDiscordEnabled)
+                NoteConfiguredSlotNameUnsafe(configuredSlot, configuredSlotName);
+            if (captureCwlsName is null || observations.Count >= MaximumOutboxItems)
+            {
+                captureActiveSinceUtc = null;
+                return;
+            }
+
+            // A different CWLS selection starts a new capture: the old coverage says nothing
+            // about the new linkshell's history.
+            if (captureActiveSinceUtc is null ||
+                !string.Equals(coveredCwlsName, captureCwlsName, StringComparison.Ordinal))
+            {
+                BeginCaptureUnsafe(captureCwlsName, now);
+            }
+
+            coveredUntilUtc = now;
+            coveredCwlsName = captureCwlsName;
+            if (now - lastCoveragePersistUtc >= CoveragePersistInterval)
+                TryPersistOutbox();
+        }
+    }
+
+    private void MarkCaptureInactive()
+    {
+        lock (gate)
+            captureActiveSinceUtc = null;
+    }
+
+    // Capture just became complete again (plugin start, login, CWLS slot readable again, outbox
+    // drained). Everything since the last moment capture was known complete for this CWLS, at
+    // most the backfill window, is read back from the game's chat log. Both ends are padded:
+    // overlap only re-derives IDs this relay already reported, which is idempotent.
+    private void BeginCaptureUnsafe(string cwlsName, DateTimeOffset at)
+    {
+        captureActiveSinceUtc = at;
+        if (slotHeldOtherCwls)
+        {
+            // The slot held another linkshell since capture last ran; its older log lines can't be
+            // attributed to this one, so history before now is off limits.
+            backfillFloor = (configuration.CwlsSlot, cwlsName, at);
+            slotHeldOtherCwls = false;
+        }
+
+        var windowStart = at - BackfillWindow;
+        var from = coveredUntilUtc is { } covered &&
+                   string.Equals(coveredCwlsName, cwlsName, StringComparison.Ordinal) &&
+                   covered > windowStart
+            ? covered - BackfillEdgePadding
+            : windowStart;
+        if (pendingBackfill is { } previous &&
+            string.Equals(previous.CwlsName, cwlsName, StringComparison.Ordinal) &&
+            previous.FromUtc < from)
+        {
+            from = previous.FromUtc;
+        }
+
+        if (from < windowStart)
+            from = windowStart;
+        if (backfillFloor is { } floor &&
+            floor.Slot == configuration.CwlsSlot &&
+            string.Equals(floor.CwlsName, cwlsName, StringComparison.Ordinal) &&
+            from < floor.FromUtc)
+        {
+            from = floor.FromUtc;
+        }
+
+        var to = at + BackfillEdgePadding;
+        pendingBackfill = from < to
+            ? new BackfillRange(cwlsName, configuration.CwlsSlot, from, to)
+            : null;
+    }
+
+    private async Task BackfillIfPendingAsync(CancellationToken cancellationToken)
+    {
+        BackfillRange? range;
+        lock (gate)
+            range = pendingBackfill;
+        if (range is null)
+            return;
+
+        // The chat log is game memory: read and parse it on the framework thread.
+        var lines = await framework.RunOnTick(
+            () => ReadBackfillLines(range),
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (lines is null)
+            return; // The chat log isn't available yet; try again next cycle.
+
+        var added = 0;
+        lock (gate)
+        {
+            if (!ReferenceEquals(pendingBackfill, range))
+                return; // Superseded by a wider range; the next cycle reads that instead.
+
+            BackfillRange? remaining = null;
+            foreach (var observation in lines)
+            {
+                if (observations.Any(item => item.ObservationId == observation.ObservationId))
+                    continue;
+                if (observations.Count >= MaximumOutboxItems)
+                {
+                    remaining = range with { FromUtc = observation.ObservedAtUtc };
+                    captureActiveSinceUtc = null;
+                    lastError = "Observation outbox is full; relay capture is paused rather than discarding older lines.";
+                    break;
+                }
+
+                InsertObservationUnsafe(observation);
+                added++;
+            }
+
+            pendingBackfill = remaining;
+            if (added > 0)
+                TryPersistOutbox();
+        }
+
+        if (added > 0)
+        {
+            log.Information(
+                "Backfilled {Count} CWLS line(s) from the game's chat log ({From:u} to {To:u}).",
+                added,
+                range.FromUtc,
+                range.ToUtc);
+        }
+    }
+
+    // Framework thread. Returns null when the chat log can't be read yet.
+    private List<ObservationEnvelope>? ReadBackfillLines(BackfillRange range)
+    {
+        var actualName = CwlsStateReader.ReadSlots().FirstOrDefault(value => value.Slot == range.Slot)?.Name;
+        if (string.IsNullOrWhiteSpace(actualName))
+            return null; // The slot list isn't readable right now; try again next cycle.
+        if (!string.Equals(actualName, range.CwlsName, StringComparison.Ordinal))
+            return []; // The slot no longer holds that CWLS, so its history can't be attributed to it.
+
+        var raw = CwlsChatLog.ReadRecent(
+            (ushort)CwlsChannels.ForSlot(range.Slot),
+            (int)range.FromUtc.ToUnixTimeSeconds(),
+            (int)range.ToUtc.ToUnixTimeSeconds());
+        if (raw is null)
+            return null;
+
+        var ordinals = new Dictionary<string, int>(StringComparer.Ordinal);
+        var result = new List<ObservationEnvelope>(raw.Count);
+        foreach (var entry in raw)
+        {
+            var line = ParseChatLine(new ReadOnlySeString(entry.Sender), new ReadOnlySeString(entry.Message));
+            if (line is null)
+                continue;
+            // This relay's own game-bound sends; the coordinator already confirms those.
+            if (IsLocalPlayer(line.SenderName) && CwlsChannels.IsRelayedDiscordLine(line.Content))
+                continue;
+
+            var key = OrdinalKey(entry.Timestamp, line.SenderName, line.Content);
+            var ordinal = ordinals.TryGetValue(key, out var seen) ? seen : 0;
+            ordinals[key] = ordinal + 1;
+            result.Add(new ObservationEnvelope(
+                CwlsChannels.ObservationId(entry.Timestamp, line.SenderName, line.Content, ordinal),
+                range.Slot,
+                line.SenderName,
+                line.SenderWorld,
+                line.Content,
+                DateTimeOffset.FromUnixTimeSeconds(entry.Timestamp),
+                runtimeInstanceId,
+                epoch,
+                range.CwlsName));
+        }
+
+        return result;
+    }
+
+    // Identical lines said within one second get distinct, repeatable IDs: the n-th occurrence
+    // seen live and the n-th occurrence read back from the log derive the same value.
+    private int NextLiveOrdinalUnsafe(long timestamp, string senderName, string content)
+    {
+        if (liveOrdinals.Count > 1024)
+        {
+            foreach (var stale in liveOrdinals.Where(item => item.Value.Timestamp < timestamp - 60).Select(item => item.Key).ToList())
+                liveOrdinals.Remove(stale);
+        }
+
+        var key = OrdinalKey(timestamp, senderName, content);
+        var ordinal = liveOrdinals.TryGetValue(key, out var seen) ? seen.Count : 0;
+        liveOrdinals[key] = (ordinal + 1, timestamp);
+        return ordinal;
+    }
+
+    private static string OrdinalKey(long timestamp, string senderName, string content) =>
+        string.Join('\u001f', timestamp.ToString(System.Globalization.CultureInfo.InvariantCulture), senderName, content);
+
+    // The outbox stays in observed order so backfilled history reaches Discord in sequence.
+    private void InsertObservationUnsafe(ObservationEnvelope observation)
+    {
+        var index = observations.Count;
+        while (index > 0 && observations[index - 1].ObservedAtUtc > observation.ObservedAtUtc)
+            index--;
+        observations.Insert(index, observation);
     }
 
     private RelaySendEligibility GetEligibility(bool requireDirection) =>
@@ -687,13 +1005,54 @@ internal sealed class CwlsRelayWorker : IDisposable
             : new RelayGameIdentity(characterName, player.HomeWorld.RowId, homeWorldName);
     }
 
-    private List<ObservationEnvelope> LoadOutbox()
+    // An outbox written before 0.5 has no coverage. That relay was already running and reporting
+    // under the old ID scheme, so re-reading the full window would report every recent line again
+    // under new IDs. Treat it as covered up to its last write (it is saved on every capture and on
+    // unload) or its newest queued line, whichever is later. Only a first install with no outbox
+    // file reads the full window.
+    private void AdoptPreCoverageOutboxUnsafe()
     {
-        if (!File.Exists(outboxPath))
-            return [];
+        if (string.IsNullOrWhiteSpace(configuration.ExpectedCwlsName))
+            return;
+
+        DateTimeOffset? covered = null;
         try
         {
-            return AtomicJsonFile.Read<ObservationOutbox>(outboxPath, RelayJsonContext.Default.Options)?.Items ?? [];
+            // 0.5 and later always write the coverage property (null until capture first runs),
+            // and such an outbox has no old-scheme history to protect.
+            if (File.ReadAllText(outboxPath).Contains("\"coveredUntilUtc\"", StringComparison.OrdinalIgnoreCase))
+                return;
+            covered = new DateTimeOffset(File.GetLastWriteTimeUtc(outboxPath), TimeSpan.Zero);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            log.Warning(exception, "Could not read the observation outbox's last write time; using its newest line.");
+        }
+
+        foreach (var item in observations)
+        {
+            if (covered is null || item.ObservedAtUtc > covered)
+                covered = item.ObservedAtUtc;
+        }
+
+        if (covered is null)
+            return;
+        coveredUntilUtc = covered;
+        coveredCwlsName = configuration.ExpectedCwlsName;
+        log.Information(
+            "Observation outbox predates capture coverage; treating {CwlsName} as covered until {CoveredUntil:u}.",
+            coveredCwlsName,
+            covered.Value);
+    }
+
+    private ObservationOutbox LoadOutbox()
+    {
+        if (!File.Exists(outboxPath))
+            return new ObservationOutbox([]);
+        try
+        {
+            var outbox = AtomicJsonFile.Read<ObservationOutbox>(outboxPath, RelayJsonContext.Default.Options);
+            return outbox is null ? new ObservationOutbox([]) : outbox with { Items = outbox.Items ?? [] };
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
@@ -701,7 +1060,7 @@ internal sealed class CwlsRelayWorker : IDisposable
             File.Move(outboxPath, quarantine, overwrite: false);
             lastError = $"A corrupt observation outbox was quarantined as {Path.GetFileName(quarantine)}.";
             log.Error(exception, "Sapphire relay observation outbox was corrupt and has been quarantined.");
-            return [];
+            return new ObservationOutbox([]);
         }
     }
 
@@ -709,7 +1068,11 @@ internal sealed class CwlsRelayWorker : IDisposable
     {
         try
         {
-            AtomicJsonFile.Write(outboxPath, new ObservationOutbox([.. observations]), RelayJsonContext.Default.Options);
+            lastCoveragePersistUtc = DateTimeOffset.UtcNow;
+            AtomicJsonFile.Write(
+                outboxPath,
+                new ObservationOutbox([.. observations], coveredUntilUtc, coveredCwlsName),
+                RelayJsonContext.Default.Options);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -749,7 +1112,14 @@ internal sealed class CwlsRelayWorker : IDisposable
 
     private sealed record SendSubmission(bool Submitted, string Detail);
     private sealed record SendAttemptResult(DeliveryOutcome Outcome, string Detail, int? SuppressedEchoSlot = null);
-    private sealed record RelayCycleContext(RelaySendEligibility SendEligibility, RelayGameIdentity Identity);
+    private sealed record RelayCycleContext(
+        RelaySendEligibility SendEligibility,
+        RelayGameIdentity Identity,
+        string? CaptureCwlsName,
+        int ConfiguredSlot,
+        string? ConfiguredSlotName);
+    private sealed record ParsedChatLine(string SenderName, string? SenderWorld, string Content);
+    private sealed record BackfillRange(string CwlsName, int Slot, DateTimeOffset FromUtc, DateTimeOffset ToUtc);
 }
 
 internal sealed record RelayTestReceipt(

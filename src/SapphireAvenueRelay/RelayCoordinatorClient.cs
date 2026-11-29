@@ -52,6 +52,7 @@ internal sealed class RelayCoordinatorClient : IDisposable
         string instanceId,
         bool canSendToGame,
         RelayGameIdentity identity,
+        string? cwlsName,
         CancellationToken cancellationToken)
     {
         using var response = await SendAsync(
@@ -63,7 +64,8 @@ internal sealed class RelayCoordinatorClient : IDisposable
                     canSendToGame,
                     identity.CharacterName,
                     identity.HomeWorldId,
-                    identity.HomeWorldName),
+                    identity.HomeWorldName,
+                    cwlsName),
                 RelayJsonContext.Default.HeartbeatRequest),
             cancellationToken).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.Conflict)
@@ -105,26 +107,39 @@ internal sealed class RelayCoordinatorClient : IDisposable
         response.EnsureSuccessStatusCode();
     }
 
-    public async Task PostObservationAsync(ObservationEnvelope observation, CancellationToken cancellationToken)
+    public async Task<ObservationSubmission> PostObservationAsync(
+        ObservationEnvelope observation,
+        string fallbackInstanceId,
+        CancellationToken cancellationToken)
     {
         using var response = await SendAsync(
             HttpMethod.Post,
             "observations",
             JsonContent.Create(
                 new ObservationRequest(
-                    observation.InstanceId ?? string.Empty,
-                    observation.Epoch,
+                    string.IsNullOrEmpty(observation.InstanceId) ? fallbackInstanceId : observation.InstanceId,
+                    Math.Max(0, observation.Epoch),
                     observation.ObservationId,
                     observation.CwlsSlot,
                     observation.SenderName,
                     observation.SenderWorld,
                     observation.Content,
-                    observation.ObservedAtUtc),
+                    observation.ObservedAtUtc,
+                    observation.CwlsName),
                 RelayJsonContext.Default.ObservationRequest),
             cancellationToken).ConfigureAwait(false);
-        if (response.StatusCode == HttpStatusCode.Conflict)
-            return;
-        response.EnsureSuccessStatusCode();
+        return response.StatusCode switch
+        {
+            // Not yet acceptable (for example no leader has reported the community CWLS yet).
+            HttpStatusCode.Conflict => ObservationSubmission.Retry,
+            // Watching a different CWLS, or a malformed line: retrying can never succeed.
+            HttpStatusCode.UnprocessableEntity or HttpStatusCode.BadRequest => ObservationSubmission.Refused,
+            _ when response.IsSuccessStatusCode => ObservationSubmission.Accepted,
+            _ => throw new HttpRequestException(
+                $"The coordinator refused an observation ({(int)response.StatusCode} {response.ReasonPhrase}).",
+                null,
+                response.StatusCode),
+        };
     }
 
     public void Dispose() => http.Dispose();

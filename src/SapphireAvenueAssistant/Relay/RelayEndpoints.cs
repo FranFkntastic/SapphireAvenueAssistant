@@ -70,6 +70,9 @@ public static class RelayEndpoints
                     identity = new RelayNodeIdentity(characterName, body.HomeWorldId.Value, homeWorldName);
                 }
 
+                // Optional: the CWLS this relay is watching. Relays before 0.5 omit it.
+                var cwlsName = RelayText.Normalize(body.CwlsName, 128);
+
                 var lease = await store.HeartbeatAsync(
                     nodeId,
                     body.InstanceId,
@@ -77,6 +80,7 @@ public static class RelayEndpoints
                     canSendToGame: body.CanSendToGame,
                     identity: identity,
                     allowLegacyHeartbeatWithoutCapability: options.Relay.AllowLegacyHeartbeatWithoutCapability,
+                    cwlsName: cwlsName,
                     cancellationToken: cancellationToken);
                 if (lease.IdentityConflict is not null)
                 {
@@ -201,8 +205,10 @@ public static class RelayEndpoints
                 var senderName = RelayText.Normalize(body.SenderName, 128);
                 var senderWorld = RelayText.Normalize(body.SenderWorld, 64);
                 var content = RelayText.Normalize(body.Content, options.Relay.BoundedMaximumMessageBytes);
+                // Any watching relay may report, so the epoch is whatever the relay last saw
+                // (0 on a fresh coordinator); only relays without a CWLS name are lease-checked.
                 if (!IsIdentifier(nodeId) || !IsIdentifier(body.ObservationId, 128) ||
-                    !IsIdentifier(body.InstanceId) || body.Epoch <= 0 ||
+                    !IsIdentifier(body.InstanceId) || body.Epoch < 0 ||
                     body.CwlsSlot is < 1 or > 8 || senderName is null || content is null)
                 {
                     return Results.BadRequest(new { error = "Invalid CWLS observation." });
@@ -218,7 +224,8 @@ public static class RelayEndpoints
                         senderName,
                         senderWorld,
                         content,
-                        body.ObservedAtUtc),
+                        body.ObservedAtUtc,
+                        RelayText.Normalize(body.CwlsName, 128)),
                     timeProvider.GetUtcNow(),
                     cancellationToken);
                 if (!result.NodeActive)
@@ -226,9 +233,42 @@ public static class RelayEndpoints
                     return Results.Unauthorized();
                 }
 
-                if (!result.LeaderAuthorized)
+                // 409 = keep the line and retry later; 422 = drop it. Relays before 0.5 drop on
+                // 409 and never receive 422 (they send no CWLS name and report only as leader).
+                switch (result.Refusal)
                 {
-                    return Results.Conflict(new { error = "Only the current relay leader may report CWLS observations." });
+                    case ObservationRefusal.TooOld:
+                        return Results.Ok(new { accepted = false, duplicate = false, ignored = "too-old" });
+                    case ObservationRefusal.WrongCwls:
+                        return Results.UnprocessableEntity(new
+                        {
+                            error = "This line was captured on a different CWLS than the community's.",
+                            retryable = false
+                        });
+                    case ObservationRefusal.CommunityCwlsMismatch:
+                        return Results.Conflict(new
+                        {
+                            error = "This relay is watching a different CWLS than the community's.",
+                            retryable = true
+                        });
+                    case ObservationRefusal.NotLeader:
+                        return Results.Conflict(new
+                        {
+                            error = "Relays that don't report their CWLS name may only report while they lead.",
+                            retryable = true
+                        });
+                    case ObservationRefusal.Unidentified:
+                        return Results.Conflict(new
+                        {
+                            error = "Report a logged-in character before reporting CWLS lines.",
+                            retryable = true
+                        });
+                    case ObservationRefusal.CommunityCwlsUnknown:
+                        return Results.Conflict(new
+                        {
+                            error = "The community CWLS isn't known yet; no relay leader has reported it.",
+                            retryable = true
+                        });
                 }
 
                 if (result.GameCommandPending)
@@ -268,7 +308,8 @@ public sealed record HeartbeatRequest(
     bool? CanSendToGame,
     string? CharacterName = null,
     long? HomeWorldId = null,
-    string? HomeWorldName = null);
+    string? HomeWorldName = null,
+    string? CwlsName = null);
 
 public sealed record PairingRequest(string PairingCode);
 
@@ -289,4 +330,5 @@ public sealed record ObservationRequest(
     string SenderName,
     string? SenderWorld,
     string Content,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    string? CwlsName = null);

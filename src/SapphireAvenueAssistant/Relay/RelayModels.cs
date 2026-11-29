@@ -121,7 +121,8 @@ public sealed record InboundObservation(
     string SenderName,
     string? SenderWorld,
     string Content,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    string? CwlsName = null);
 
 public sealed record DiscordPublishWorkItem(
     string ObservationId,
@@ -133,7 +134,8 @@ public sealed record DiscordPublishWorkItem(
     string SenderName,
     string? SenderWorld,
     string Content,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    bool ShowObservedTime = false);
 
 public enum DiscordPublishRouteCheck
 {
@@ -158,11 +160,27 @@ public sealed record CwlsEnqueueResult(
     string? MessageId = null,
     bool Inserted = false);
 
+public enum ObservationRefusal
+{
+    None,
+
+    // Retryable: the relay keeps the line and offers it again later.
+    NotLeader, // a relay that sends no CWLS name (before 0.5) may only report while it leads
+    Unidentified, // the relay has not reported its character and home world yet
+    CommunityCwlsUnknown, // no leader has reported the community's CWLS name yet
+    CommunityCwlsMismatch, // the relay watches another CWLS; kept until it agrees or the line is too old
+
+    // Terminal: the relay drops the line.
+    WrongCwls, // the relay watches the community's CWLS, but captured this line on another one
+    TooOld // observed before the backfill window; never published
+}
+
 public sealed record ObservationResult(
     bool NodeActive,
-    bool LeaderAuthorized,
+    bool Authorized,
     bool Inserted,
-    bool GameCommandPending = false);
+    bool GameCommandPending = false,
+    ObservationRefusal Refusal = ObservationRefusal.None);
 
 public enum NodeMutationResult
 {

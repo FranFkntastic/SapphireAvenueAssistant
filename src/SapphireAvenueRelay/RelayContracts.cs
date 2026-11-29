@@ -8,7 +8,8 @@ internal sealed record HeartbeatRequest(
     bool CanSendToGame,
     string? CharacterName,
     uint? HomeWorldId,
-    string? HomeWorldName);
+    string? HomeWorldName,
+    string? CwlsName = null);
 internal sealed record HeartbeatResponse(
     string Role,
     long Epoch,
@@ -47,7 +48,8 @@ internal sealed record ObservationRequest(
     string SenderName,
     string? SenderWorld,
     string Content,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    string? CwlsName = null);
 
 internal sealed record ObservationEnvelope(
     string ObservationId,
@@ -57,9 +59,22 @@ internal sealed record ObservationEnvelope(
     string Content,
     DateTimeOffset ObservedAtUtc,
     string? InstanceId = null,
-    long Epoch = 0);
+    long Epoch = 0,
+    string? CwlsName = null);
 
-internal sealed record ObservationOutbox(List<ObservationEnvelope> Items);
+// CoveredUntilUtc/CoveredCwlsName: the last moment this installation was known to be capturing
+// that CWLS live, so a restart backfills only the gap instead of everything it already reported.
+internal sealed record ObservationOutbox(
+    List<ObservationEnvelope> Items,
+    DateTimeOffset? CoveredUntilUtc = null,
+    string? CoveredCwlsName = null);
+
+internal enum ObservationSubmission
+{
+    Accepted, // recorded, a duplicate, or too old to publish: drop it
+    Retry, // the coordinator can't take it yet: keep it and stop flushing for now
+    Refused, // permanently refused: drop it
+}
 
 internal sealed record RelaySnapshot(
     string Schema,

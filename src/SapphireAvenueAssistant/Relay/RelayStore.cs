@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging.Abstractions;
 using SapphireAvenue.BridgeProtocol;
 using SapphireAvenueAssistant.Configuration;
 using System.Security.Cryptography;
@@ -12,19 +13,21 @@ public sealed partial class RelayStore
     private readonly SapphireAvenueOptions sapphireOptions;
     private readonly RelayOptions options;
     private readonly SemaphoreSlim gate = new(1, 1);
+    private readonly ILogger<RelayStore> logger;
 
     public RelayStore(SapphireAvenueOptions options)
-        : this(options, Directory.GetCurrentDirectory())
+        : this(options, Directory.GetCurrentDirectory(), NullLogger<RelayStore>.Instance)
     {
     }
 
-    public RelayStore(SapphireAvenueOptions options, IHostEnvironment environment)
-        : this(options, environment.ContentRootPath)
+    public RelayStore(SapphireAvenueOptions options, IHostEnvironment environment, ILogger<RelayStore> logger)
+        : this(options, environment.ContentRootPath, logger)
     {
     }
 
-    private RelayStore(SapphireAvenueOptions options, string contentRoot)
+    private RelayStore(SapphireAvenueOptions options, string contentRoot, ILogger<RelayStore> logger)
     {
+        this.logger = logger;
         sapphireOptions = options;
         this.options = options.Relay;
         var databasePath = Path.GetFullPath(this.options.DatabasePath, contentRoot);
@@ -147,6 +150,8 @@ public sealed partial class RelayStore
                 """;
             await command.ExecuteNonQueryAsync(cancellationToken);
             await EnsureColumnAsync(
+                connection, "leader_state", "ineligible_since_ms", "INTEGER NULL", cancellationToken);
+            await EnsureColumnAsync(
                 connection, "inbound_observations", "publish_channel_id", "TEXT NULL", cancellationToken);
             await EnsureColumnAsync(
                 connection, "inbound_observations", "publish_config_revision", "INTEGER NULL", cancellationToken);
@@ -178,6 +183,7 @@ public sealed partial class RelayStore
                 connection, "outbound_messages", "reaction_retry_at_ms", "INTEGER NULL", cancellationToken);
             await EnsureColumnAsync(
                 connection, "outbound_messages", "reaction_clear_attempts", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
+            await EnsureObservationReportSchemaAsync(connection, cancellationToken);
             await using (var reactionIndex = connection.CreateCommand())
             {
                 reactionIndex.CommandText = """
@@ -391,6 +397,7 @@ public sealed partial class RelayStore
         bool? canSendToGame = null,
         RelayNodeIdentity? identity = null,
         bool allowLegacyHeartbeatWithoutCapability = true,
+        string? cwlsName = null,
         CancellationToken cancellationToken = default)
     {
         await gate.WaitAsync(cancellationToken);
@@ -441,10 +448,12 @@ public sealed partial class RelayStore
                         character_name = COALESCE($characterName, character_name),
                         character_name_normalized = COALESCE($characterNameNormalized, character_name_normalized),
                         home_world_id = COALESCE($homeWorldId, home_world_id),
-                        home_world_name = COALESCE($homeWorldName, home_world_name)
+                        home_world_name = COALESCE($homeWorldName, home_world_name),
+                        cwls_name = $cwlsName
                     WHERE node_id = $nodeId
                       AND revoked_at_ms IS NULL;
                     """;
+                seen.Parameters.AddWithValue("$cwlsName", (object?)cwlsName ?? DBNull.Value);
                 seen.Parameters.AddWithValue("$now", nowMs);
                 seen.Parameters.AddWithValue("$instanceId", instanceId);
                 seen.Parameters.AddWithValue("$canSendToGame", effectiveCanSendToGame ? 1 : 0);
@@ -466,6 +475,25 @@ public sealed partial class RelayStore
             var hasIdentity = await HasNodeIdentityAsync(connection, transaction, nodeId, cancellationToken);
             effectiveCanSendToGame &= hasIdentity || allowLegacyHeartbeatWithoutCapability;
 
+            // A relay watching a different CWLS than the established community one can't lead: it
+            // would send Discord messages into that linkshell and could redefine the community name.
+            var communityCwlsName = await ReadCommunityCwlsNameAsync(connection, transaction, cancellationToken);
+            var cwlsConflict = cwlsName is not null && communityCwlsName is not null &&
+                !string.Equals(cwlsName, communityCwlsName, StringComparison.Ordinal);
+            if (cwlsConflict)
+            {
+                effectiveCanSendToGame = false;
+                if (ShouldLogCwlsMismatch($"heartbeat:{nodeId}", nowMs))
+                {
+                    logger.LogWarning(
+                        "Relay node {NodeId} is watching CWLS {RelayCwls}, but the community CWLS is {CommunityCwls}; it can't lead and its lines are held. A manager can reset the community CWLS with /bridge configure. Repeats are logged at most every {IntervalMinutes} minutes.",
+                        nodeId,
+                        cwlsName,
+                        communityCwlsName,
+                        CwlsMismatchLogInterval.TotalMinutes);
+                }
+            }
+
             var state = await ReadLeaderAsync(connection, transaction, cancellationToken);
             var preferred = await ReadPreferredNodeAsync(connection, transaction, cancellationToken);
             var isPreferred = preferred is not null &&
@@ -473,8 +501,45 @@ public sealed partial class RelayStore
             var sameLiveInstance = state.ExpiresAtMs > nowMs &&
                 string.Equals(state.NodeId, nodeId, StringComparison.Ordinal) &&
                 string.Equals(state.InstanceId, instanceId, StringComparison.Ordinal);
+            // A live leader that momentarily cannot send (loading screen, transient CWLS slot read)
+            // keeps its lease and epoch for a fixed, built-in grace. Releasing instantly bumped the
+            // epoch on every blip and opened the lease to any other paired node. Sends stay safe:
+            // the plugin only claims outbound work on an eligible cycle and re-verifies before
+            // submitting. Reporting no longer depends on leadership at all.
+            var graceMs = (long)options.LeaderLeaseDuration.TotalMilliseconds;
             if (sameLiveInstance && !effectiveCanSendToGame)
             {
+                // A CWLS conflict is not a blip: release at once instead of holding the grace.
+                var ineligibleSinceMs = state.IneligibleSinceMs ?? nowMs;
+                if (!cwlsConflict &&
+                    nowMs - ineligibleSinceMs < (long)LeaderIneligibilityGrace.TotalMilliseconds)
+                {
+                    var graceExpiresAt = now + options.LeaderLeaseDuration;
+                    await using var hold = connection.CreateCommand();
+                    hold.Transaction = transaction;
+                    hold.CommandText = """
+                        UPDATE leader_state
+                        SET expires_at_ms = $expiresAt,
+                            ineligible_since_ms = $ineligibleSince
+                        WHERE singleton = 1;
+                        """;
+                    hold.Parameters.AddWithValue("$expiresAt", graceExpiresAt.ToUnixTimeMilliseconds());
+                    hold.Parameters.AddWithValue("$ineligibleSince", ineligibleSinceMs);
+                    await hold.ExecuteNonQueryAsync(cancellationToken);
+                    await RecordCommunityCwlsNameAsync(connection, transaction, cwlsName, cancellationToken);
+                    transaction.Commit();
+                    if (state.IneligibleSinceMs is null)
+                    {
+                        logger.LogInformation(
+                            "Relay leader {NodeId} reported it cannot send to game; holding epoch {Epoch} for up to {GraceSeconds}s grace.",
+                            nodeId,
+                            state.Epoch,
+                            LeaderIneligibilityGrace.TotalSeconds);
+                    }
+
+                    return new LeaderLease(true, true, isPreferred, state.Epoch, graceExpiresAt);
+                }
+
                 var releasedEpoch = checked(state.Epoch + 1);
                 await using var release = connection.CreateCommand();
                 release.Transaction = transaction;
@@ -483,12 +548,20 @@ public sealed partial class RelayStore
                     SET epoch = $epoch,
                         node_id = NULL,
                         instance_id = NULL,
-                        expires_at_ms = 0
+                        expires_at_ms = 0,
+                        ineligible_since_ms = NULL
                     WHERE singleton = 1;
                     """;
                 release.Parameters.AddWithValue("$epoch", releasedEpoch);
                 await release.ExecuteNonQueryAsync(cancellationToken);
                 transaction.Commit();
+                logger.LogInformation(
+                    "Relay leadership changed: {OldNodeId} -> (none), epoch {OldEpoch} -> {NewEpoch}, reason {Reason} (ineligible for {IneligibleMs} ms).",
+                    nodeId,
+                    state.Epoch,
+                    releasedEpoch,
+                    cwlsConflict ? "cwls-mismatch" : "released-after-grace",
+                    nowMs - ineligibleSinceMs);
                 return new LeaderLease(true, false, isPreferred, releasedEpoch, now);
             }
 
@@ -499,7 +572,7 @@ public sealed partial class RelayStore
                     !string.Equals(preferred.Value.NodeId, nodeId, StringComparison.Ordinal))
                 {
                     var preferredReferenceMs = preferred.Value.LastSeenAtMs ?? preferred.Value.ConfiguredAtMs;
-                    canTakeLeadership = preferredReferenceMs + (long)options.LeaderLeaseDuration.TotalMilliseconds <= nowMs;
+                    canTakeLeadership = preferredReferenceMs + graceMs <= nowMs;
                 }
             }
 
@@ -514,7 +587,8 @@ public sealed partial class RelayStore
                     SET epoch = $epoch,
                         node_id = $nodeId,
                         instance_id = $instanceId,
-                        expires_at_ms = $expiresAt
+                        expires_at_ms = $expiresAt,
+                        ineligible_since_ms = NULL
                     WHERE singleton = 1;
                     """;
                 update.Parameters.AddWithValue("$epoch", epoch);
@@ -522,7 +596,27 @@ public sealed partial class RelayStore
                 update.Parameters.AddWithValue("$instanceId", instanceId);
                 update.Parameters.AddWithValue("$expiresAt", expiresAt.ToUnixTimeMilliseconds());
                 await update.ExecuteNonQueryAsync(cancellationToken);
+                await RecordCommunityCwlsNameAsync(connection, transaction, cwlsName, cancellationToken);
                 transaction.Commit();
+                if (!sameLiveInstance)
+                {
+                    logger.LogInformation(
+                        "Relay leadership changed: {OldNodeId} -> {NewNodeId}, epoch {OldEpoch} -> {NewEpoch}, reason {Reason}.",
+                        state.NodeId ?? "(none)",
+                        nodeId,
+                        state.Epoch,
+                        epoch,
+                        state.NodeId is null ? "acquired-vacant" : "expired");
+                }
+                else if (state.IneligibleSinceMs is { } recoveredSinceMs)
+                {
+                    logger.LogInformation(
+                        "Relay leader {NodeId} can send to game again after {IneligibleMs} ms; kept epoch {Epoch}.",
+                        nodeId,
+                        nowMs - recoveredSinceMs,
+                        epoch);
+                }
+
                 return new LeaderLease(true, true, isPreferred, epoch, expiresAt);
             }
 
@@ -925,90 +1019,6 @@ public sealed partial class RelayStore
         }
     }
 
-    public async Task<ObservationResult> EnqueueObservationAsync(
-        string nodeId,
-        string instanceId,
-        long epoch,
-        InboundObservation observation,
-        DateTimeOffset receivedAt,
-        CancellationToken cancellationToken = default)
-    {
-        await gate.WaitAsync(cancellationToken);
-        try
-        {
-            await using var connection = await OpenAsync(cancellationToken);
-            using var transaction = connection.BeginTransaction();
-            if (!await IsActiveNodeAsync(connection, transaction, nodeId, cancellationToken))
-            {
-                transaction.Commit();
-                return new ObservationResult(false, false, false);
-            }
-
-            var receivedAtMs = receivedAt.ToUnixTimeMilliseconds();
-            var leader = await ReadLeaderAsync(connection, transaction, cancellationToken);
-            if (leader.Epoch != epoch || leader.ExpiresAtMs <= receivedAtMs ||
-                !string.Equals(leader.NodeId, nodeId, StringComparison.Ordinal) ||
-                !string.Equals(leader.InstanceId, instanceId, StringComparison.Ordinal))
-            {
-                transaction.Commit();
-                return new ObservationResult(true, false, false);
-            }
-
-            // Observation acceptance and command execution continue while paused; only Discord
-            // publication pauses. A "!sadb link" line is stored redacted and never published,
-            // whatever its outcome.
-            var gameCommand = InGameCommands.TryParse(observation.Content);
-            var isLinkLine = gameCommand?.Kind == GameCommandKind.Link;
-            await using var insert = connection.CreateCommand();
-            insert.Transaction = transaction;
-            insert.CommandText = """
-                INSERT OR IGNORE INTO inbound_observations(
-                    observation_id,
-                    reporting_node_id,
-                    cwls_slot,
-                    sender_name,
-                    sender_world,
-                    content,
-                    observed_at_ms,
-                    received_at_ms,
-                    publication_state)
-                VALUES (
-                    $observationId,
-                    $nodeId,
-                    $cwlsSlot,
-                    $senderName,
-                    $senderWorld,
-                    $content,
-                    $observedAt,
-                    $receivedAt,
-                    $state);
-                """;
-            insert.Parameters.AddWithValue("$observationId", observation.ObservationId);
-            insert.Parameters.AddWithValue("$nodeId", nodeId);
-            insert.Parameters.AddWithValue("$cwlsSlot", observation.CwlsSlot);
-            insert.Parameters.AddWithValue("$senderName", observation.SenderName);
-            insert.Parameters.AddWithValue("$senderWorld", (object?)observation.SenderWorld ?? DBNull.Value);
-            insert.Parameters.AddWithValue(
-                "$content",
-                isLinkLine ? InGameCommands.RedactedLinkContent : observation.Content);
-            insert.Parameters.AddWithValue("$observedAt", observation.ObservedAtUtc.ToUnixTimeMilliseconds());
-            insert.Parameters.AddWithValue("$receivedAt", receivedAtMs);
-            insert.Parameters.AddWithValue(
-                "$state",
-                (int)(isLinkLine ? PublicationState.Withheld : PublicationState.Pending));
-            var inserted = await insert.ExecuteNonQueryAsync(cancellationToken) == 1;
-            var commandPending = inserted && gameCommand is not null &&
-                await AcceptGameCommandAsync(
-                    connection, transaction, nodeId, observation, gameCommand, receivedAtMs, cancellationToken);
-            transaction.Commit();
-            return new ObservationResult(true, true, inserted, commandPending);
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
-
     public async Task<DiscordPublishWorkItem?> ClaimDiscordPublishAsync(
         string guildId,
         DateTimeOffset now,
@@ -1043,6 +1053,8 @@ public sealed partial class RelayStore
                 expire.Parameters.AddWithValue("$now", nowMs);
                 await expire.ExecuteNonQueryAsync(cancellationToken);
             }
+
+            await WithholdPreChannelObservationsAsync(connection, transaction, cancellationToken);
 
             await using var select = connection.CreateCommand();
             select.Transaction = transaction;
@@ -1114,7 +1126,9 @@ public sealed partial class RelayStore
                 senderName,
                 senderWorld,
                 content,
-                observedAt);
+                observedAt,
+                // Late lines (backfill, a relay catching up) show their original in-game time.
+                ShowObservedTime: now - observedAt > LateObservationThreshold);
         }
         finally
         {
@@ -1602,11 +1616,13 @@ public sealed partial class RelayStore
             var preferredDisplay = configuration?.PreferredNodeId is { } preferredNodeId
                 ? await ReadNodeDisplayAsync(connection, transaction, preferredNodeId, cancellationToken)
                 : null;
+            var communityCwlsName = await ReadCommunityCwlsNameAsync(connection, transaction, cancellationToken);
             var response = configuration is null
                 ? "The CWLS relay is not configured."
                 : $"Relay {(configuration.IsPaused ? "paused" : "running")} in <#{configuration.ChannelId}> for " +
                     (configuration.AllowedRoleId is null ? "everyone in the server" : $"<@&{configuration.AllowedRoleId}>") +
-                    $". Preferred node: {(preferredDisplay is null ? "automatic" : RelayText.EscapeDiscordMarkdown(preferredDisplay))}.";
+                    $". Preferred node: {(preferredDisplay is null ? "automatic" : RelayText.EscapeDiscordMarkdown(preferredDisplay))}." +
+                    $" CWLS: {(communityCwlsName is null ? "not reported yet" : RelayText.EscapeDiscordMarkdown(communityCwlsName))}.";
             return new BridgeManagementResult(true, false, false, response);
         }
 
@@ -1651,10 +1667,15 @@ public sealed partial class RelayStore
             configure.CommandText = """
                 INSERT INTO community_relay_configuration(
                     singleton, guild_id, channel_id, allowed_role_id, is_paused,
-                    preferred_node_id, revision, updated_by_discord_user_id, updated_at_ms)
-                VALUES (1, $guildId, $channelId, $roleId, 0, NULL, 1, $actorId, $now)
+                    preferred_node_id, revision, updated_by_discord_user_id, updated_at_ms,
+                    channel_configured_at_ms)
+                VALUES (1, $guildId, $channelId, $roleId, 0, NULL, 1, $actorId, $now, $now)
                 ON CONFLICT(singleton) DO UPDATE SET
                     guild_id = excluded.guild_id,
+                    channel_configured_at_ms = CASE
+                        WHEN community_relay_configuration.channel_id = excluded.channel_id
+                        THEN community_relay_configuration.channel_configured_at_ms
+                        ELSE excluded.channel_configured_at_ms END,
                     channel_id = excluded.channel_id,
                     allowed_role_id = excluded.allowed_role_id,
                     revision = community_relay_configuration.revision + 1,
@@ -1667,6 +1688,8 @@ public sealed partial class RelayStore
             configure.Parameters.AddWithValue("$actorId", request.ActorDiscordUserId);
             configure.Parameters.AddWithValue("$now", nowMs);
             await configure.ExecuteNonQueryAsync(cancellationToken);
+            // The deliberate way to change the community CWLS: the next leader sets it again.
+            await ClearCommunityCwlsNameAsync(connection, transaction, cancellationToken);
             return new BridgeManagementResult(
                 true, false, false, $"CWLS relay configured for <#{request.ChannelId}> and <@&{request.RoleId}>.");
         }
@@ -1686,7 +1709,9 @@ public sealed partial class RelayStore
             change.CommandText = request.Action == BridgeManagementAction.SetChannel
                 ? """
                     UPDATE community_relay_configuration
-                    SET channel_id = $value, revision = revision + 1,
+                    SET channel_configured_at_ms = CASE
+                            WHEN channel_id = $value THEN channel_configured_at_ms ELSE $now END,
+                        channel_id = $value, revision = revision + 1,
                         updated_by_discord_user_id = $actorId, updated_at_ms = $now
                     WHERE singleton = 1 AND guild_id = $guildId;
                     """
@@ -1876,6 +1901,7 @@ public sealed partial class RelayStore
                 return Failure("That relay node is unknown or already revoked.");
             }
 
+            var leaderBeforeRevoke = await ReadLeaderAsync(connection, transaction, cancellationToken);
             await using var fence = connection.CreateCommand();
             fence.Transaction = transaction;
             fence.CommandText = """
@@ -1889,13 +1915,15 @@ public sealed partial class RelayStore
                 SET epoch = epoch + 1,
                     node_id = NULL,
                     instance_id = NULL,
-                    expires_at_ms = 0
+                    expires_at_ms = 0,
+                    ineligible_since_ms = NULL
                 WHERE singleton = 1 AND node_id = $nodeId;
                 """;
             fence.Parameters.AddWithValue("$nodeId", request.NodeId);
             fence.Parameters.AddWithValue("$actorId", request.ActorDiscordUserId);
             fence.Parameters.AddWithValue("$now", nowMs);
             await fence.ExecuteNonQueryAsync(cancellationToken);
+            LogLeaderFencedByRevocation(leaderBeforeRevoke, request.NodeId, "revoked");
             return new BridgeManagementResult(
                 true,
                 false,
@@ -2109,7 +2137,23 @@ public sealed partial class RelayStore
         return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken)) == 1;
     }
 
-    private static async Task RevokeAndFenceNodeAsync(
+    private void LogLeaderFencedByRevocation(
+        (long Epoch, string? NodeId, string? InstanceId, long ExpiresAtMs, long? IneligibleSinceMs) leaderBefore,
+        string revokedNodeId,
+        string reason)
+    {
+        if (string.Equals(leaderBefore.NodeId, revokedNodeId, StringComparison.Ordinal))
+        {
+            logger.LogInformation(
+                "Relay leadership changed: {OldNodeId} -> (none), epoch {OldEpoch} -> {NewEpoch}, reason {Reason}.",
+                revokedNodeId,
+                leaderBefore.Epoch,
+                leaderBefore.Epoch + 1,
+                reason);
+        }
+    }
+
+    private async Task RevokeAndFenceNodeAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         string nodeId,
@@ -2117,6 +2161,7 @@ public sealed partial class RelayStore
         string actor,
         CancellationToken cancellationToken)
     {
+        var leaderBeforeRevoke = await ReadLeaderAsync(connection, transaction, cancellationToken);
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
@@ -2136,13 +2181,15 @@ public sealed partial class RelayStore
             SET epoch = epoch + 1,
                 node_id = NULL,
                 instance_id = NULL,
-                expires_at_ms = 0
+                expires_at_ms = 0,
+                ineligible_since_ms = NULL
             WHERE singleton = 1 AND node_id = $nodeId;
             """;
         command.Parameters.AddWithValue("$nodeId", nodeId);
         command.Parameters.AddWithValue("$now", nowMs);
         command.Parameters.AddWithValue("$actor", actor);
         await command.ExecuteNonQueryAsync(cancellationToken);
+        LogLeaderFencedByRevocation(leaderBeforeRevoke, nodeId, $"revoked ({actor})");
     }
 
     private async Task SeedConfigurationAsync(SqliteConnection connection, CancellationToken cancellationToken)
@@ -2158,8 +2205,9 @@ public sealed partial class RelayStore
         command.CommandText = """
             INSERT OR IGNORE INTO community_relay_configuration(
                 singleton, guild_id, channel_id, allowed_role_id, is_paused,
-                preferred_node_id, revision, updated_by_discord_user_id, updated_at_ms)
-            VALUES (1, $guildId, $channelId, $roleId, 0, NULL, 1, 'configuration-bootstrap', $now);
+                preferred_node_id, revision, updated_by_discord_user_id, updated_at_ms,
+                channel_configured_at_ms)
+            VALUES (1, $guildId, $channelId, $roleId, 0, NULL, 1, 'configuration-bootstrap', $now, NULL);
             """;
         command.Parameters.AddWithValue("$guildId", discord.GuildId);
         command.Parameters.AddWithValue("$channelId", discord.ChannelId);
@@ -2285,7 +2333,8 @@ public sealed partial class RelayStore
             SET epoch = epoch + 1,
                 node_id = NULL,
                 instance_id = NULL,
-                expires_at_ms = 0
+                expires_at_ms = 0,
+                ineligible_since_ms = NULL
             WHERE node_id IN (SELECT node_id FROM relay_nodes WHERE revoked_at_ms IS NOT NULL);
             CREATE UNIQUE INDEX IF NOT EXISTS ux_relay_nodes_character_world
             ON relay_nodes(character_name_normalized, home_world_id)
@@ -2319,14 +2368,14 @@ public sealed partial class RelayStore
         return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken)) == 1;
     }
 
-    private static async Task<(long Epoch, string? NodeId, string? InstanceId, long ExpiresAtMs)> ReadLeaderAsync(
+    private static async Task<(long Epoch, string? NodeId, string? InstanceId, long ExpiresAtMs, long? IneligibleSinceMs)> ReadLeaderAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = "SELECT epoch, node_id, instance_id, expires_at_ms FROM leader_state WHERE singleton = 1;";
+        command.CommandText = "SELECT epoch, node_id, instance_id, expires_at_ms, ineligible_since_ms FROM leader_state WHERE singleton = 1;";
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
@@ -2337,7 +2386,8 @@ public sealed partial class RelayStore
             reader.GetInt64(0),
             reader.IsDBNull(1) ? null : reader.GetString(1),
             reader.IsDBNull(2) ? null : reader.GetString(2),
-            reader.GetInt64(3));
+            reader.GetInt64(3),
+            reader.IsDBNull(4) ? null : reader.GetInt64(4));
     }
 
     // Chat-like channel lines and command replies must not land in the game long after the

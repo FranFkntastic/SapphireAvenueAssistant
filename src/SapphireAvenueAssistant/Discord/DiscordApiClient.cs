@@ -139,7 +139,12 @@ public sealed class DiscordApiClient(
         {
             Content = JsonContent.Create(new
             {
-                content = $"[CWLS{workItem.CwlsSlot}] **{sender}{world}:** {content}",
+                // The slot number is one client's and means nothing to anyone else; the relay
+                // channel already identifies the linkshell. A late line (backfill, catch-up) leads
+                // with its original in-game time, which Discord renders in each viewer's own zone.
+                content = workItem.ShowObservedTime
+                    ? $"<t:{workItem.ObservedAtUtc.ToUnixTimeSeconds()}:t> **{sender}{world}:** {content}"
+                    : $"**{sender}{world}:** {content}",
                 nonce,
                 allowed_mentions = new
                 {
