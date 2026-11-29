@@ -95,6 +95,44 @@ public static class DiscordInteractionEndpoints
                         return AutocompleteResponse(choices);
                     }
 
+                    if (string.Equals(commandName, "sadb", StringComparison.Ordinal) &&
+                        TryReadSubcommand(data, out var memberSubcommand) &&
+                        TryGetString(memberSubcommand, "name", out var memberSubcommandName) &&
+                        memberSubcommandName is "link" or "unlink")
+                    {
+                        // Character linking is open to every server member; the link itself
+                        // grants nothing; in-game mutations recheck Manage Server each time.
+                        if (memberSubcommandName == "unlink")
+                        {
+                            var removed = await store.UnlinkCharactersAsync(userId, cancellationToken);
+                            return InteractionResponse(removed == 0
+                                ? "You have no linked characters."
+                                : $"Removed {removed} linked character{(removed == 1 ? string.Empty : "s")}.");
+                        }
+
+                        if (!TryReadOption(memberSubcommand, "character", out var characterName) ||
+                            !TryReadOption(memberSubcommand, "world", out var homeWorld))
+                        {
+                            return InteractionError("Provide your character name and home world.");
+                        }
+
+                        var linkCode = await store.IssueCharacterLinkCodeAsync(
+                            userId,
+                            characterName,
+                            homeWorld,
+                            timeProvider.GetUtcNow(),
+                            cancellationToken);
+                        if (linkCode is null)
+                        {
+                            return InteractionError("Provide your character name and home world.");
+                        }
+
+                        return InteractionResponse(
+                            $"Within 10 minutes, as **{RelayText.EscapeDiscordMarkdown(linkCode.CharacterDisplay)}**, " +
+                            $"say this in the relayed CWLS:\n```text\n!sadb link {linkCode.Code}\n```\n" +
+                            "The code works once, and only from that character. That line is never posted to Discord.");
+                    }
+
                     if (string.Equals(commandName, "bridge", StringComparison.Ordinal))
                     {
                         if (!HasManageGuildPermission(root))
@@ -243,6 +281,20 @@ public static class DiscordInteractionEndpoints
 
         BridgeManagementRequest New(BridgeManagementAction action) =>
             new(interactionId, guildId, actorUserId, action);
+    }
+
+    private static bool TryReadSubcommand(JsonElement data, out JsonElement subcommand)
+    {
+        subcommand = default;
+        if (!data.TryGetProperty("options", out var options) ||
+            options.ValueKind != JsonValueKind.Array ||
+            options.GetArrayLength() != 1)
+        {
+            return false;
+        }
+
+        subcommand = options[0];
+        return subcommand.ValueKind == JsonValueKind.Object;
     }
 
     private static bool TryReadOption(JsonElement subcommand, string optionName, out string value)

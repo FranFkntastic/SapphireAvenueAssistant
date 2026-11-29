@@ -46,6 +46,13 @@ builder.Services.AddHostedService(services => services.GetRequiredService<Discor
 builder.Services.AddHostedService<DiscordInboundPublisher>();
 builder.Services.AddSingleton<DiscordReactionWorker>();
 builder.Services.AddHostedService(services => services.GetRequiredService<DiscordReactionWorker>());
+builder.Services.AddHttpClient<IDiscordMemberAuthority, DiscordMemberAuthority>(client =>
+{
+    client.BaseAddress = new Uri("https://discord.com/api/v10/");
+    client.Timeout = TimeSpan.FromSeconds(10);
+});
+builder.Services.AddSingleton<InGameCommandWorker>();
+builder.Services.AddHostedService(services => services.GetRequiredService<InGameCommandWorker>());
 builder.Services.AddSingleton<ChannelMessageIngestor>();
 builder.Services.AddSingleton<DiscordGatewayService>();
 builder.Services.AddHostedService(services => services.GetRequiredService<DiscordGatewayService>());

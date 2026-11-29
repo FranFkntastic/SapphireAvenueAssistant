@@ -16,6 +16,9 @@ public static class OutboundOrigin
 {
     public const string Interaction = "interaction";
     public const string Channel = "channel";
+
+    // Coordinator-authored replies to in-game "!sadb" commands.
+    public const string Command = "command";
 }
 
 public sealed record ChannelOutboundSource(string ChannelId, string MessageId);
@@ -77,7 +80,10 @@ public enum PublicationState
     Published,
     Retry,
     Ambiguous,
-    Failed
+    Failed,
+
+    // Accepted but deliberately never published to Discord (a "!sadb link" line).
+    Withheld
 }
 
 public sealed record LeaderLease(
@@ -152,7 +158,11 @@ public sealed record CwlsEnqueueResult(
     string? MessageId = null,
     bool Inserted = false);
 
-public sealed record ObservationResult(bool NodeActive, bool LeaderAuthorized, bool Inserted);
+public sealed record ObservationResult(
+    bool NodeActive,
+    bool LeaderAuthorized,
+    bool Inserted,
+    bool GameCommandPending = false);
 
 public enum NodeMutationResult
 {

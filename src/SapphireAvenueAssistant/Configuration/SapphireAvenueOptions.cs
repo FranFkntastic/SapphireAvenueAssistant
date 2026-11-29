@@ -61,6 +61,10 @@ public sealed class RelayOptions
 
     public int ChannelMessageMaxQueueSeconds { get; init; } = 120;
 
+    // An in-game "!sadb" command observed longer than this before the coordinator accepts it is
+    // recorded as stale and never executed (an outbox replay after a restart must not pause the bridge).
+    public int InGameCommandMaxAgeSeconds { get; init; } = 60;
+
     public bool AllowLegacyHeartbeatWithoutCapability { get; init; } = true;
 
     public Dictionary<string, string> NodeTokens { get; init; } = new(StringComparer.Ordinal);
@@ -73,6 +77,9 @@ public sealed class RelayOptions
 
     public TimeSpan ChannelMessageMaxQueueDuration =>
         TimeSpan.FromSeconds(Math.Clamp(ChannelMessageMaxQueueSeconds, 15, 3600));
+
+    public TimeSpan InGameCommandMaxAge =>
+        TimeSpan.FromSeconds(Math.Clamp(InGameCommandMaxAgeSeconds, 5, 600));
 
     public int BoundedMaximumMessageBytes => Math.Clamp(MaximumMessageBytes, 64, 500);
 

@@ -102,6 +102,7 @@ public sealed class DiscordCommandRegistrationService(
                 name = "bridge",
                 description = "Manage this server's CWLS relay",
                 type = 1,
+                // Shown only to Manage Server members; the endpoint still rechecks every call.
                 default_member_permissions = "32",
                 options = new object[]
                 {
@@ -122,6 +123,24 @@ public sealed class DiscordCommandRegistrationService(
                     Subcommand("clear-preference", "Return node selection to automatic failover"),
                     Subcommand("revoke-node", "Permanently revoke a relay node",
                         new { name = "node", description = "Character and home world", type = 3, required = true, autocomplete = true })
+                }
+            }),
+        (
+            "sadb",
+            new
+            {
+                name = "sadb",
+                description = "Link your FFXIV character for in-game !sadb commands",
+                type = 1,
+                // Visible to every member: a link grants nothing by itself, and in-game
+                // pause/resume recheck Manage Server live each time.
+                default_member_permissions = (string?)null,
+                options = new object[]
+                {
+                    Subcommand("link", "Link your FFXIV character for in-game !sadb commands",
+                        new { name = "character", description = "Character name, e.g. Firstname Lastname", type = 3, required = true, max_length = 32 },
+                        new { name = "world", description = "The character's home world", type = 3, required = true, max_length = 32 }),
+                    Subcommand("unlink", "Remove every FFXIV character you linked")
                 }
             })
     ];
