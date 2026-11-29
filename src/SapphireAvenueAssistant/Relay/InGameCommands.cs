@@ -102,7 +102,7 @@ public static class InGameCommands
 
     // Replies never carry Discord user names, Discord IDs, node IDs or role names.
     public const string HelpReply =
-        "Commands: !sadb status · !sadb link CODE (get a code with /bridge link in Discord) · !sadb pause · !sadb resume";
+        "Commands: !sadb status · !sadb link CODE (get a code with /sadb link in Discord) · !sadb pause · !sadb resume";
 
     public static string StatusReply(bool? paused, string? leaderDisplay, int queued) =>
         paused is null
@@ -110,7 +110,7 @@ public static class InGameCommands
             : $"Relay {(paused.Value ? "paused" : "live")} · leading relay: {leaderDisplay ?? "none"} · " +
                 $"{queued} {(queued == 1 ? "line" : "lines")} queued for the game.";
 
-    public const string LinkUsageReply = "Usage: !sadb link CODE. Get a code with /bridge link in Discord.";
+    public const string LinkUsageReply = "Usage: !sadb link CODE. Get a code with /sadb link in Discord.";
     public const string LinkRefusedReply = "That link code isn't valid for this character.";
     public const string LinkWorldUnknownReply = "Can't confirm this character's home world, so it can't be linked.";
 
@@ -118,7 +118,7 @@ public static class InGameCommands
         $"Linked {characterDisplay} to a Discord account.";
 
     public const string NotConfiguredReply = "The relay is not configured yet.";
-    public const string NotLinkedReply = "Link this character first: use /bridge link in Discord.";
+    public const string NotLinkedReply = "Link this character first: use /sadb link in Discord.";
     public const string NotPermittedReply = "Pausing or resuming needs Manage Server on the linked Discord account.";
     public const string UnverifiableReply = "Couldn't verify Discord permissions right now, so nothing changed.";
     public const string MutationFailedReply = "The relay could not be changed right now.";

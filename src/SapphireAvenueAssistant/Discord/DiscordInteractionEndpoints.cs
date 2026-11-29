@@ -95,7 +95,7 @@ public static class DiscordInteractionEndpoints
                         return AutocompleteResponse(choices);
                     }
 
-                    if (string.Equals(commandName, "bridge", StringComparison.Ordinal) &&
+                    if (string.Equals(commandName, "sadb", StringComparison.Ordinal) &&
                         TryReadSubcommand(data, out var memberSubcommand) &&
                         TryGetString(memberSubcommand, "name", out var memberSubcommandName) &&
                         memberSubcommandName is "link" or "unlink")

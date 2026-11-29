@@ -27,7 +27,7 @@ $env:SapphireAvenue__Relay__PublicBaseUrl = 'https://relay.example/community/'
 dotnet run --project .\src\SapphireAvenueAssistant
 ```
 
-Discord's Interactions Endpoint URL is `https://<host>/discord/interactions`. The coordinator reconciles the guild commands it owns (`cwls` and `bridge`) without deleting unrelated commands. `/bridge` is visible to every member because `/bridge link` and `/bridge unlink` are member commands; every management subcommand still requires Manage Server, and the endpoint rechecks the current signed permission on each one.
+Discord's Interactions Endpoint URL is `https://<host>/discord/interactions`. The coordinator reconciles the guild commands it owns (`cwls`, `bridge` and `sadb`) without deleting unrelated commands. `/bridge` is shown only to members with Manage Server, and the endpoint rechecks the current signed permission on every call. `/sadb link` and `/sadb unlink` are open to every member.
 
 ## Discord application setup
 
@@ -65,12 +65,12 @@ CWLS members can talk to the bridge from in-game chat without installing anythin
 |---|---|
 | `!sadb` or `!sadb help` | Lists the commands. |
 | `!sadb status` | Shows whether the relay is live or paused, which character is relaying, and how many lines are queued for the game. |
-| `!sadb link CODE` | Links the speaking character to the Discord account that ran `/bridge link`. |
+| `!sadb link CODE` | Links the speaking character to the Discord account that ran `/sadb link`. |
 | `!sadb pause` / `!sadb resume` | Pauses or resumes the relay. The character must be linked, and its Discord account must currently have Manage Server. |
 
 Answers appear in the CWLS as `[Discord · SADB] ...` and are mirrored to the relay channel along with the command, so managers can see who did what. A paused relay still answers commands.
 
-To link a character, run `/bridge link character:<name> world:<home world>` in Discord. The bot replies privately with a ten-minute, single-use code. Say `!sadb link CODE` from that exact character. The code only works from the character and home world it was issued for, so someone who overhears it can't use it, and the link line itself is never posted to Discord. Linking again from another Discord account moves the character to that account. `/bridge unlink` removes all of your links.
+To link a character, run `/sadb link character:<name> world:<home world>` in Discord. The bot replies privately with a ten-minute, single-use code. Say `!sadb link CODE` from that exact character. The code only works from the character and home world it was issued for, so someone who overhears it can't use it, and the link line itself is never posted to Discord. Linking again from another Discord account moves the character to that account. `/sadb unlink` removes all of your links.
 
 Each character can run one command every 5 seconds, and the bridge sends at most 6 command answers a minute; extra commands are ignored. A command seen more than `Relay:InGameCommandMaxAgeSeconds` (default 60) before the coordinator receives it is ignored, so a backlog delivered after downtime never replays a pause.
 

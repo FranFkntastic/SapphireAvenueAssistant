@@ -38,6 +38,7 @@ public sealed class DiscordMemberAuthority(
         try
         {
             string[] memberRoles;
+            var timedOut = false;
             using (var member = await GetAsync(
                 $"guilds/{Uri.EscapeDataString(guildId)}/members/{Uri.EscapeDataString(discordUserId)}",
                 cancellationToken))
@@ -64,6 +65,19 @@ public sealed class DiscordMemberAuthority(
                     roles.ValueKind != JsonValueKind.Array)
                 {
                     return ManageGuildAuthority.Unverifiable;
+                }
+
+                // A timed-out member keeps only view permissions unless they own the server or
+                // hold Administrator, matching what Discord would send in a signed interaction.
+                if (payload.RootElement.TryGetProperty("communication_disabled_until", out var timeout) &&
+                    timeout.ValueKind == JsonValueKind.String)
+                {
+                    if (!DateTimeOffset.TryParse(timeout.GetString(), out var until))
+                    {
+                        return ManageGuildAuthority.Unverifiable;
+                    }
+
+                    timedOut = until > DateTimeOffset.UtcNow;
                 }
 
                 memberRoles = roles.EnumerateArray()
@@ -117,7 +131,12 @@ public sealed class DiscordMemberAuthority(
                 permissions |= rolePermissions;
             }
 
-            return (permissions & (Administrator | ManageGuild)) != 0
+            if ((permissions & Administrator) != 0)
+            {
+                return ManageGuildAuthority.Permitted;
+            }
+
+            return !timedOut && (permissions & ManageGuild) != 0
                 ? ManageGuildAuthority.Permitted
                 : ManageGuildAuthority.Denied;
         }

@@ -336,7 +336,9 @@ public sealed partial class RelayStore
             state = GameCommandState.Stale;
         }
         else if (await IsGameCommandRateLimitedAsync(
-            connection, transaction, characterKey, worldKey, receivedAtMs, cancellationToken))
+            connection, transaction, characterKey, worldKey,
+            command.Kind is GameCommandKind.Pause or GameCommandKind.Resume,
+            receivedAtMs, cancellationToken))
         {
             state = GameCommandState.RateLimited;
         }
@@ -432,12 +434,15 @@ public sealed partial class RelayStore
     }
 
     // At most one processed (executed, refused or pending) command per character per 5 s, and at
-    // most 6 command replies per minute in total. Over-limit commands get no reply.
+    // most 6 command replies per minute in total. Over-limit commands get no reply. Pause and
+    // resume still use a reply slot but are never refused by the global budget, so chatter can't
+    // keep a manager from resuming the bridge.
     private static async Task<bool> IsGameCommandRateLimitedAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         string characterKey,
         string? worldKey,
+        bool exemptFromGlobalBudget,
         long nowMs,
         CancellationToken cancellationToken)
     {
@@ -463,7 +468,8 @@ public sealed partial class RelayStore
         command.Parameters.AddWithValue("$replyCutoff", nowMs - (long)GlobalCommandReplyWindow.TotalMilliseconds);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        return reader.GetInt64(0) > 0 || reader.GetInt64(1) >= GlobalCommandReplyLimit;
+        return reader.GetInt64(0) > 0 ||
+            (!exemptFromGlobalBudget && reader.GetInt64(1) >= GlobalCommandReplyLimit);
     }
 
     private async Task<string> BuildStatusReplyAsync(

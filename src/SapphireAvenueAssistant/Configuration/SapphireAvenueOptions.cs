@@ -81,7 +81,7 @@ public sealed class RelayOptions
     public TimeSpan InGameCommandMaxAge =>
         TimeSpan.FromSeconds(Math.Clamp(InGameCommandMaxAgeSeconds, 5, 600));
 
-    public int BoundedMaximumMessageBytes =>Math.Clamp(MaximumMessageBytes, 64, 500);
+    public int BoundedMaximumMessageBytes => Math.Clamp(MaximumMessageBytes, 64, 500);
 
     public bool CanIssueConnectionStrings
     {
