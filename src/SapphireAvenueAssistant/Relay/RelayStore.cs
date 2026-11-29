@@ -6,7 +6,7 @@ using System.Text;
 
 namespace SapphireAvenueAssistant.Relay;
 
-public sealed class RelayStore
+public sealed partial class RelayStore
 {
     private readonly string connectionString;
     private readonly SapphireAvenueOptions sapphireOptions;
@@ -188,6 +188,7 @@ public sealed class RelayStore
             }
 
             await EnsureNodeIdentityIndexAsync(connection, cancellationToken);
+            await EnsureInGameCommandSchemaAsync(connection, cancellationToken);
             await SeedConfigurationAsync(connection, cancellationToken);
             await SeedRelayNodesAsync(connection, cancellationToken);
         }
@@ -248,51 +249,13 @@ public sealed class RelayStore
         DateTimeOffset now,
         CancellationToken cancellationToken = default)
     {
-        var requestHash = HashSecret(string.Join(
-            '\n',
-            (int)request.Action,
-            request.ChannelId ?? string.Empty,
-            request.RoleId ?? string.Empty,
-            request.NodeId ?? string.Empty));
         await gate.WaitAsync(cancellationToken);
         try
         {
             await using var connection = await OpenAsync(cancellationToken);
             using var transaction = connection.BeginTransaction();
-            var replay = await ReadManagementReplayAsync(
-                connection,
-                transaction,
-                request.InteractionId,
-                requestHash,
-                cancellationToken);
-            if (replay is not null)
-            {
-                transaction.Commit();
-                return replay;
-            }
-
-            var result = await ApplyBridgeMutationAsync(connection, transaction, request, now, cancellationToken);
-            var persistedResponse = request.Action == BridgeManagementAction.AddNode && result.Succeeded
-                ? "This interaction already created the node. Run `/bridge add-node` again if you no longer have its one-time pairing code."
-                : result.Response;
-            await using var audit = connection.CreateCommand();
-            audit.Transaction = transaction;
-            audit.CommandText = """
-                INSERT INTO discord_management_interactions(
-                    interaction_id, guild_id, actor_discord_user_id, action,
-                    request_hash, response, succeeded, created_at_ms)
-                VALUES ($interactionId, $guildId, $actorId, $action,
-                        $requestHash, $response, $succeeded, $createdAt);
-                """;
-            audit.Parameters.AddWithValue("$interactionId", request.InteractionId);
-            audit.Parameters.AddWithValue("$guildId", request.GuildId);
-            audit.Parameters.AddWithValue("$actorId", request.ActorDiscordUserId);
-            audit.Parameters.AddWithValue("$action", (int)request.Action);
-            audit.Parameters.AddWithValue("$requestHash", requestHash);
-            audit.Parameters.AddWithValue("$response", persistedResponse);
-            audit.Parameters.AddWithValue("$succeeded", result.Succeeded ? 1 : 0);
-            audit.Parameters.AddWithValue("$createdAt", now.ToUnixTimeMilliseconds());
-            await audit.ExecuteNonQueryAsync(cancellationToken);
+            var result = await ApplyBridgeManagementInTransactionAsync(
+                connection, transaction, request, now, cancellationToken);
             transaction.Commit();
             return result;
         }
@@ -300,6 +263,57 @@ public sealed class RelayStore
         {
             gate.Release();
         }
+    }
+
+    // The one management mutation path: replay check, mutation and audit row, all in the
+    // caller's transaction. Signed /bridge interactions and in-game "!sadb pause/resume" share it.
+    private async Task<BridgeManagementResult> ApplyBridgeManagementInTransactionAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        BridgeManagementRequest request,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        var requestHash = HashSecret(string.Join(
+            '\n',
+            (int)request.Action,
+            request.ChannelId ?? string.Empty,
+            request.RoleId ?? string.Empty,
+            request.NodeId ?? string.Empty));
+        var replay = await ReadManagementReplayAsync(
+            connection,
+            transaction,
+            request.InteractionId,
+            requestHash,
+            cancellationToken);
+        if (replay is not null)
+        {
+            return replay;
+        }
+
+        var result = await ApplyBridgeMutationAsync(connection, transaction, request, now, cancellationToken);
+        var persistedResponse = request.Action == BridgeManagementAction.AddNode && result.Succeeded
+            ? "This interaction already created the node. Run `/bridge add-node` again if you no longer have its one-time pairing code."
+            : result.Response;
+        await using var audit = connection.CreateCommand();
+        audit.Transaction = transaction;
+        audit.CommandText = """
+            INSERT INTO discord_management_interactions(
+                interaction_id, guild_id, actor_discord_user_id, action,
+                request_hash, response, succeeded, created_at_ms)
+            VALUES ($interactionId, $guildId, $actorId, $action,
+                    $requestHash, $response, $succeeded, $createdAt);
+            """;
+        audit.Parameters.AddWithValue("$interactionId", request.InteractionId);
+        audit.Parameters.AddWithValue("$guildId", request.GuildId);
+        audit.Parameters.AddWithValue("$actorId", request.ActorDiscordUserId);
+        audit.Parameters.AddWithValue("$action", (int)request.Action);
+        audit.Parameters.AddWithValue("$requestHash", requestHash);
+        audit.Parameters.AddWithValue("$response", persistedResponse);
+        audit.Parameters.AddWithValue("$succeeded", result.Succeeded ? 1 : 0);
+        audit.Parameters.AddWithValue("$createdAt", now.ToUnixTimeMilliseconds());
+        await audit.ExecuteNonQueryAsync(cancellationToken);
+        return result;
     }
 
     public async Task<PairingExchangeResult?> ExchangePairingCodeAsync(
@@ -727,6 +741,8 @@ public sealed class RelayStore
                 return new OutboundClaimResult(true, false, null);
             }
 
+            // Pause is enforced when member lines are enqueued, never here: a paused bridge must
+            // still deliver in-game command replies (e.g. the answer to "!sadb resume").
             await using var select = connection.CreateCommand();
             select.Transaction = transaction;
             select.CommandText = """
@@ -839,12 +855,14 @@ public sealed class RelayStore
             }
 
             var isChannelOrigin = string.Equals(origin, OutboundOrigin.Channel, StringComparison.Ordinal);
+            var isCommandReply = string.Equals(origin, OutboundOrigin.Command, StringComparison.Ordinal);
             var nextState = outcome switch
             {
                 DeliveryOutcome.Sent => OutboundState.Sent,
                 // A channel line is chat, not a command: a definite not-sent is terminal (a cross
-                // reaction) rather than silently retried. Interaction-origin lines keep their requeue.
-                DeliveryOutcome.NotSent when isChannelOrigin => OutboundState.NotSent,
+                // reaction) rather than silently retried. A command reply is only useful now, so
+                // it is terminal too. Interaction-origin lines keep their requeue.
+                DeliveryOutcome.NotSent when isChannelOrigin || isCommandReply => OutboundState.NotSent,
                 DeliveryOutcome.NotSent => OutboundState.Pending,
                 DeliveryOutcome.Ambiguous => OutboundState.Ambiguous,
                 _ => throw new ArgumentOutOfRangeException(nameof(outcome))
@@ -881,7 +899,8 @@ public sealed class RelayStore
             var completed = await update.ExecuteNonQueryAsync(cancellationToken) == 1;
 
             // A relay that reports echoSlot suppressed its own echo observation. For /cwls message
-            // sends the coordinator therefore publishes the confirmation line itself, through the
+            // sends and in-game command replies (origin "command", mirrored to Discord as an audit
+            // trail) the coordinator therefore publishes the confirmation line itself, through the
             // ordinary observation queue (deterministic ID -> deterministic Discord nonce). Channel
             // lines are confirmed only by their reaction; legacy relays that omit echoSlot still
             // report their echo as an observation, so nothing is enqueued for them here.
@@ -935,6 +954,11 @@ public sealed class RelayStore
                 return new ObservationResult(true, false, false);
             }
 
+            // Observation acceptance and command execution continue while paused; only Discord
+            // publication pauses. A "!sadb link" line is stored redacted and never published,
+            // whatever its outcome.
+            var gameCommand = InGameCommands.TryParse(observation.Content);
+            var isLinkLine = gameCommand?.Kind == GameCommandKind.Link;
             await using var insert = connection.CreateCommand();
             insert.Transaction = transaction;
             insert.CommandText = """
@@ -964,13 +988,20 @@ public sealed class RelayStore
             insert.Parameters.AddWithValue("$cwlsSlot", observation.CwlsSlot);
             insert.Parameters.AddWithValue("$senderName", observation.SenderName);
             insert.Parameters.AddWithValue("$senderWorld", (object?)observation.SenderWorld ?? DBNull.Value);
-            insert.Parameters.AddWithValue("$content", observation.Content);
+            insert.Parameters.AddWithValue(
+                "$content",
+                isLinkLine ? InGameCommands.RedactedLinkContent : observation.Content);
             insert.Parameters.AddWithValue("$observedAt", observation.ObservedAtUtc.ToUnixTimeMilliseconds());
             insert.Parameters.AddWithValue("$receivedAt", receivedAtMs);
-            insert.Parameters.AddWithValue("$state", (int)PublicationState.Pending);
+            insert.Parameters.AddWithValue(
+                "$state",
+                (int)(isLinkLine ? PublicationState.Withheld : PublicationState.Pending));
             var inserted = await insert.ExecuteNonQueryAsync(cancellationToken) == 1;
+            var commandPending = inserted && gameCommand is not null &&
+                await AcceptGameCommandAsync(
+                    connection, transaction, nodeId, observation, gameCommand, receivedAtMs, cancellationToken);
             transaction.Commit();
-            return new ObservationResult(true, true, inserted);
+            return new ObservationResult(true, true, inserted, commandPending);
         }
         finally
         {
@@ -2309,7 +2340,8 @@ public sealed class RelayStore
             reader.GetInt64(3));
     }
 
-    // Chat-like channel lines must not land in the game long after the conversation moved on.
+    // Chat-like channel lines and command replies must not land in the game long after the
+    // conversation moved on.
     // Anything still unclaimed past the window is sealed as never sent; a claimed line is left to
     // the ordinary completion/claim-expiry path. Interaction-origin lines are never touched.
     private async Task<int> ExpireStaleChannelOutboundAsync(
@@ -2325,13 +2357,14 @@ public sealed class RelayStore
             SET state = $notSent,
                 completion_reason = 'expired',
                 completed_at_ms = $now
-            WHERE origin = $channel
+            WHERE origin IN ($channel, $command)
               AND state = $pending
               AND created_at_ms <= $cutoff;
             """;
         command.Parameters.AddWithValue("$notSent", (int)OutboundState.NotSent);
         command.Parameters.AddWithValue("$pending", (int)OutboundState.Pending);
         command.Parameters.AddWithValue("$channel", OutboundOrigin.Channel);
+        command.Parameters.AddWithValue("$command", OutboundOrigin.Command);
         command.Parameters.AddWithValue("$now", nowMs);
         command.Parameters.AddWithValue(
             "$cutoff",

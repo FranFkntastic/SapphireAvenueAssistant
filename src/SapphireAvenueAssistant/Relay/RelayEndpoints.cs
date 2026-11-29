@@ -189,6 +189,7 @@ public static class RelayEndpoints
                 RelayAuthenticator authenticator,
                 RelayStore store,
                 Configuration.SapphireAvenueOptions options,
+                Discord.InGameCommandWorker commandWorker,
                 TimeProvider timeProvider,
                 CancellationToken cancellationToken) =>
             {
@@ -228,6 +229,11 @@ public static class RelayEndpoints
                 if (!result.LeaderAuthorized)
                 {
                     return Results.Conflict(new { error = "Only the current relay leader may report CWLS observations." });
+                }
+
+                if (result.GameCommandPending)
+                {
+                    commandWorker.Wake();
                 }
 
                 return Results.Ok(new { accepted = true, duplicate = !result.Inserted });

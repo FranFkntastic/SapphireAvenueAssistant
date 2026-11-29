@@ -102,9 +102,16 @@ public sealed class DiscordCommandRegistrationService(
                 name = "bridge",
                 description = "Manage this server's CWLS relay",
                 type = 1,
-                default_member_permissions = "32",
+                // Visible to every member because link/unlink are member commands. Discord can
+                // only gate a whole command, so the endpoint rechecks Manage Server on every
+                // management subcommand instead.
+                default_member_permissions = (string?)null,
                 options = new object[]
                 {
+                    Subcommand("link", "Link your FFXIV character for in-game !sadb commands",
+                        new { name = "character", description = "Character name, e.g. Firstname Lastname", type = 3, required = true, max_length = 32 },
+                        new { name = "world", description = "The character's home world", type = 3, required = true, max_length = 32 }),
+                    Subcommand("unlink", "Remove every FFXIV character you linked"),
                     Subcommand("status", "Show relay configuration and state"),
                     Subcommand("list-nodes", "List relay nodes and their status"),
                     Subcommand("add-node", "Create a one-time node pairing code"),
