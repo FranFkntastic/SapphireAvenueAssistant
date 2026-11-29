@@ -168,9 +168,10 @@ public enum ObservationRefusal
     NotLeader, // a relay that sends no CWLS name (before 0.5) may only report while it leads
     Unidentified, // the relay has not reported its character and home world yet
     CommunityCwlsUnknown, // no leader has reported the community's CWLS name yet
+    CommunityCwlsMismatch, // the relay watches another CWLS; kept until it agrees or the line is too old
 
     // Terminal: the relay drops the line.
-    WrongCwls, // the relay is watching a different linkshell
+    WrongCwls, // the relay watches the community's CWLS, but captured this line on another one
     TooOld // observed before the backfill window; never published
 }
 

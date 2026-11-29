@@ -475,6 +475,25 @@ public sealed partial class RelayStore
             var hasIdentity = await HasNodeIdentityAsync(connection, transaction, nodeId, cancellationToken);
             effectiveCanSendToGame &= hasIdentity || allowLegacyHeartbeatWithoutCapability;
 
+            // A relay watching a different CWLS than the established community one can't lead: it
+            // would send Discord messages into that linkshell and could redefine the community name.
+            var communityCwlsName = await ReadCommunityCwlsNameAsync(connection, transaction, cancellationToken);
+            var cwlsConflict = cwlsName is not null && communityCwlsName is not null &&
+                !string.Equals(cwlsName, communityCwlsName, StringComparison.Ordinal);
+            if (cwlsConflict)
+            {
+                effectiveCanSendToGame = false;
+                if (ShouldLogCwlsMismatch($"heartbeat:{nodeId}", nowMs))
+                {
+                    logger.LogWarning(
+                        "Relay node {NodeId} is watching CWLS {RelayCwls}, but the community CWLS is {CommunityCwls}; it can't lead and its lines are held. A manager can reset the community CWLS with /bridge configure. Repeats are logged at most every {IntervalMinutes} minutes.",
+                        nodeId,
+                        cwlsName,
+                        communityCwlsName,
+                        CwlsMismatchLogInterval.TotalMinutes);
+                }
+            }
+
             var state = await ReadLeaderAsync(connection, transaction, cancellationToken);
             var preferred = await ReadPreferredNodeAsync(connection, transaction, cancellationToken);
             var isPreferred = preferred is not null &&
@@ -490,8 +509,10 @@ public sealed partial class RelayStore
             var graceMs = (long)options.LeaderLeaseDuration.TotalMilliseconds;
             if (sameLiveInstance && !effectiveCanSendToGame)
             {
+                // A CWLS conflict is not a blip: release at once instead of holding the grace.
                 var ineligibleSinceMs = state.IneligibleSinceMs ?? nowMs;
-                if (nowMs - ineligibleSinceMs < (long)LeaderIneligibilityGrace.TotalMilliseconds)
+                if (!cwlsConflict &&
+                    nowMs - ineligibleSinceMs < (long)LeaderIneligibilityGrace.TotalMilliseconds)
                 {
                     var graceExpiresAt = now + options.LeaderLeaseDuration;
                     await using var hold = connection.CreateCommand();
@@ -539,7 +560,7 @@ public sealed partial class RelayStore
                     nodeId,
                     state.Epoch,
                     releasedEpoch,
-                    "released-after-grace",
+                    cwlsConflict ? "cwls-mismatch" : "released-after-grace",
                     nowMs - ineligibleSinceMs);
                 return new LeaderLease(true, false, isPreferred, releasedEpoch, now);
             }
@@ -1595,11 +1616,13 @@ public sealed partial class RelayStore
             var preferredDisplay = configuration?.PreferredNodeId is { } preferredNodeId
                 ? await ReadNodeDisplayAsync(connection, transaction, preferredNodeId, cancellationToken)
                 : null;
+            var communityCwlsName = await ReadCommunityCwlsNameAsync(connection, transaction, cancellationToken);
             var response = configuration is null
                 ? "The CWLS relay is not configured."
                 : $"Relay {(configuration.IsPaused ? "paused" : "running")} in <#{configuration.ChannelId}> for " +
                     (configuration.AllowedRoleId is null ? "everyone in the server" : $"<@&{configuration.AllowedRoleId}>") +
-                    $". Preferred node: {(preferredDisplay is null ? "automatic" : RelayText.EscapeDiscordMarkdown(preferredDisplay))}.";
+                    $". Preferred node: {(preferredDisplay is null ? "automatic" : RelayText.EscapeDiscordMarkdown(preferredDisplay))}." +
+                    $" CWLS: {(communityCwlsName is null ? "not reported yet" : RelayText.EscapeDiscordMarkdown(communityCwlsName))}.";
             return new BridgeManagementResult(true, false, false, response);
         }
 
@@ -1665,6 +1688,8 @@ public sealed partial class RelayStore
             configure.Parameters.AddWithValue("$actorId", request.ActorDiscordUserId);
             configure.Parameters.AddWithValue("$now", nowMs);
             await configure.ExecuteNonQueryAsync(cancellationToken);
+            // The deliberate way to change the community CWLS: the next leader sets it again.
+            await ClearCommunityCwlsNameAsync(connection, transaction, cancellationToken);
             return new BridgeManagementResult(
                 true, false, false, $"CWLS relay configured for <#{request.ChannelId}> and <@&{request.RoleId}>.");
         }

@@ -242,8 +242,14 @@ public static class RelayEndpoints
                     case ObservationRefusal.WrongCwls:
                         return Results.UnprocessableEntity(new
                         {
-                            error = "This relay is watching a different CWLS than the community's.",
+                            error = "This line was captured on a different CWLS than the community's.",
                             retryable = false
+                        });
+                    case ObservationRefusal.CommunityCwlsMismatch:
+                        return Results.Conflict(new
+                        {
+                            error = "This relay is watching a different CWLS than the community's.",
+                            retryable = true
                         });
                     case ObservationRefusal.NotLeader:
                         return Results.Conflict(new

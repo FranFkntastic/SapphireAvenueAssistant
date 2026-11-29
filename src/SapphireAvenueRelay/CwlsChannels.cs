@@ -46,8 +46,12 @@ internal static class CwlsChannels
     // again from the log is one report to the coordinator. The ordinal separates identical lines
     // said within the same second. Other relays may derive different values (or the same one);
     // the coordinator, not this ID, decides when reports from different relays are one line.
+    // The "v2-" prefix tells the coordinator which scheme an ID uses: relays before 0.5 hashed the
+    // raw payload bytes into a bare hex ID, so the same line gets a different ID after an upgrade.
+    public const string ObservationIdPrefix = "v2-";
+
     public static string ObservationId(long timestamp, string senderName, string content, int ordinal) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+        ObservationIdPrefix + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             $"sadb-observation-v2\u001f{timestamp}\u001f{senderName}\u001f{content}\u001f{ordinal}"))).ToLowerInvariant();
 
     // Lines the relay itself put into the CWLS on Discord's behalf.

@@ -23,10 +23,16 @@ internal static unsafe class CwlsChatLog
         if (module is null)
             return null;
 
-        var count = (int)Math.Min(module->LogMessageCount, module->LogMessageIndex.LongCount);
+        // GetLogMessageDetail takes the logical message number, 0..LogMessageCount-1, newest last
+        // (verified in ffxiv_dx11.exe 2026.06: LogModule.GetCurrentLogIndex returns
+        // LogMessageCount - 1 and GetLogMessageRaw refuses index >= LogMessageCount, then serves
+        // age = current - index from the in-memory LogMessageIndex or the game's older chunks).
+        // It is not a position in LogMessageIndex, whose size stops tracking the count once the
+        // game spills older lines out of memory.
+        var newest = module->LogMessageCount - 1;
         var lines = new List<ChatLogLine>();
-        var scanned = 0;
-        for (var index = count - 1; index >= 0 && scanned < MaximumEntriesScanned; index--, scanned++)
+        var oldest = Math.Max(0, newest - MaximumEntriesScanned + 1);
+        for (var index = newest; index >= oldest; index--)
         {
             if (!module->GetLogMessageDetail(
                     index,

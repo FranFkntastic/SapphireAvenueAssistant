@@ -31,12 +31,22 @@ public sealed partial class RelayStore
 
     private const string BotEchoPrefix = "[Discord · ";
 
+    // Relays from 0.5 prefix their report IDs with this; older relays send a bare hex hash of the
+    // raw payload bytes, so the same line has a different ID before and after an upgrade.
+    private const string CurrentReportIdPrefix = "v2-";
+
+    // A relay that keeps disagreeing about the CWLS retries every few seconds; say so once per
+    // node per this interval instead of on every attempt.
+    private static readonly TimeSpan CwlsMismatchLogInterval = TimeSpan.FromMinutes(5);
+    private readonly Dictionary<string, long> cwlsMismatchLoggedAtMs = new(StringComparer.Ordinal);
+
     private static async Task EnsureObservationReportSchemaAsync(
         SqliteConnection connection,
         CancellationToken cancellationToken)
     {
-        // Additive only: existing observation_id primary keys stay valid, and pre-migration rows
-        // simply have no dedupe key (they are older than any acceptable report anyway).
+        // Additive only: existing observation_id primary keys stay valid. Recent pre-migration
+        // rows get their dedupe key filled in below, so a relay reporting the same line again
+        // right after the coordinator upgrade matches them instead of publishing it twice.
         await EnsureColumnAsync(connection, "leader_state", "cwls_name", "TEXT NULL", cancellationToken);
         await EnsureColumnAsync(connection, "relay_nodes", "cwls_name", "TEXT NULL", cancellationToken);
         await EnsureColumnAsync(connection, "inbound_observations", "dedupe_key", "TEXT NULL", cancellationToken);
@@ -62,10 +72,69 @@ public sealed partial class RelayStore
             ON observation_reports(received_at_ms);
             """;
         await command.ExecuteNonQueryAsync(cancellationToken);
+        await BackfillLegacyDedupeKeysAsync(connection, cancellationToken);
     }
 
-    // The community CWLS name is the one the current leader reports, or the last one a leader
-    // reported. A leader heartbeat without a name (an older plugin) leaves it unchanged.
+    // Rows written before dedupe keys existed. Only rows near the newest one can still be matched
+    // (reports older than the backfill window are refused), so older history is left alone.
+    private static async Task BackfillLegacyDedupeKeysAsync(
+        SqliteConnection connection,
+        CancellationToken cancellationToken)
+    {
+        var rows = new List<(string Id, string SenderName, string? SenderWorld, string Content)>();
+        await using (var select = connection.CreateCommand())
+        {
+            select.CommandText = """
+                SELECT observation_id, sender_name, sender_world, content
+                FROM inbound_observations
+                WHERE dedupe_key IS NULL
+                  AND observed_at_ms >= (SELECT MAX(observed_at_ms) FROM inbound_observations) - $horizon;
+                """;
+            select.Parameters.AddWithValue("$horizon", (long)ObservationReportRetention.TotalMilliseconds);
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                rows.Add((
+                    reader.GetString(0),
+                    reader.GetString(1),
+                    reader.IsDBNull(2) ? null : reader.GetString(2),
+                    reader.GetString(3)));
+            }
+        }
+
+        if (rows.Count == 0)
+        {
+            return;
+        }
+
+        using var transaction = connection.BeginTransaction();
+        foreach (var row in rows)
+        {
+            await using var update = connection.CreateCommand();
+            update.Transaction = transaction;
+            update.CommandText = """
+                UPDATE inbound_observations
+                SET dedupe_key = $dedupeKey,
+                    sender_world_key = $worldKey
+                WHERE observation_id = $id AND dedupe_key IS NULL;
+                """;
+            update.Parameters.AddWithValue(
+                "$dedupeKey", ComputeDedupeKey(RelayText.NormalizeIdentityKey(row.SenderName), row.Content));
+            update.Parameters.AddWithValue(
+                "$worldKey",
+                row.SenderWorld is null ? DBNull.Value : RelayText.NormalizeIdentityKey(row.SenderWorld));
+            update.Parameters.AddWithValue("$id", row.Id);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        transaction.Commit();
+    }
+
+    // The community CWLS name is set by the first leader that reports one, then stays put. A later
+    // relay reporting a different name can't redefine it, and can't lead either (HeartbeatAsync).
+    // Only a manager re-running /bridge configure clears it; the next leader then sets it again.
+    // A relay watching the wrong linkshell is far likelier than the community's linkshell
+    // changing, and a silent redefinition would hand the Discord channel to that relay.
     private static async Task RecordCommunityCwlsNameAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
@@ -79,9 +148,38 @@ public sealed partial class RelayStore
 
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = "UPDATE leader_state SET cwls_name = $name WHERE singleton = 1;";
+        command.CommandText = "UPDATE leader_state SET cwls_name = $name WHERE singleton = 1 AND cwls_name IS NULL;";
         command.Parameters.AddWithValue("$name", cwlsName);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task ClearCommunityCwlsNameAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "UPDATE leader_state SET cwls_name = NULL WHERE singleton = 1;";
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // Callers hold the store gate.
+    private bool ShouldLogCwlsMismatch(string key, long nowMs)
+    {
+        if (cwlsMismatchLoggedAtMs.TryGetValue(key, out var loggedAtMs) &&
+            nowMs - loggedAtMs < (long)CwlsMismatchLogInterval.TotalMilliseconds)
+        {
+            return false;
+        }
+
+        if (cwlsMismatchLoggedAtMs.Count > 256)
+        {
+            cwlsMismatchLoggedAtMs.Clear();
+        }
+
+        cwlsMismatchLoggedAtMs[key] = nowMs;
+        return true;
     }
 
     public async Task<ObservationResult> EnqueueObservationAsync(
@@ -170,7 +268,8 @@ public sealed partial class RelayStore
             }
 
             var match = await FindDuplicateObservationAsync(
-                connection, transaction, nodeId, dedupeKey, worldKey, observedAtMs, cancellationToken);
+                connection, transaction, nodeId, observation.ObservationId, dedupeKey, worldKey, observedAtMs,
+                cancellationToken);
             if (match is not null)
             {
                 await InsertObservationReportAsync(
@@ -274,9 +373,26 @@ public sealed partial class RelayStore
         var isCurrentLeader = leader.Epoch == epoch && leader.ExpiresAtMs > receivedAtMs &&
             string.Equals(leader.NodeId, nodeId, StringComparison.Ordinal) &&
             string.Equals(leader.InstanceId, instanceId, StringComparison.Ordinal);
+        var communityName = await ReadCommunityCwlsNameAsync(connection, transaction, cancellationToken);
 
         if (reporter.CwlsName is null)
         {
+            // A line that names its CWLS comes from 0.5 or later and must still be the
+            // community's, even when the relay isn't watching anything right now.
+            if (observation.CwlsName is not null)
+            {
+                if (communityName is null)
+                {
+                    return ObservationRefusal.CommunityCwlsUnknown;
+                }
+
+                if (!string.Equals(observation.CwlsName, communityName, StringComparison.Ordinal))
+                {
+                    LogCwlsMismatch(nodeId, observation.CwlsName, null, communityName, retryable: true, receivedAtMs);
+                    return ObservationRefusal.CommunityCwlsMismatch;
+                }
+            }
+
             // Relays before 0.5 send no CWLS name and only report while they lead. Keep accepting
             // exactly that, as before; their non-leader input is refused.
             if (isCurrentLeader)
@@ -300,7 +416,6 @@ public sealed partial class RelayStore
             return ObservationRefusal.Unidentified;
         }
 
-        var communityName = await ReadCommunityCwlsNameAsync(connection, transaction, cancellationToken);
         if (communityName is null)
         {
             logger.LogWarning(
@@ -309,17 +424,50 @@ public sealed partial class RelayStore
             return ObservationRefusal.CommunityCwlsUnknown;
         }
 
-        if (!string.Equals(reporter.CwlsName, communityName, StringComparison.Ordinal) ||
-            (observation.CwlsName is not null &&
-             !string.Equals(observation.CwlsName, communityName, StringComparison.Ordinal)))
+        if (string.Equals(reporter.CwlsName, communityName, StringComparison.Ordinal))
         {
-            logger.LogWarning(
-                "Refused CWLS observation from node {NodeId}: it is watching a different CWLS than the community's.",
-                nodeId);
+            if (observation.CwlsName is null ||
+                string.Equals(observation.CwlsName, communityName, StringComparison.Ordinal))
+            {
+                return ObservationRefusal.None;
+            }
+
+            // The relay watches the community's CWLS now but captured this line on another one
+            // (its selection changed since). Nothing will ever make it the community's line.
+            LogCwlsMismatch(nodeId, observation.CwlsName, reporter.CwlsName, communityName, retryable: false, receivedAtMs);
             return ObservationRefusal.WrongCwls;
         }
 
-        return ObservationRefusal.None;
+        // The relay watches a different CWLS than the community's. From here that can't be told
+        // apart from a community name a manager is about to correct, so the line is kept for
+        // retry; if nothing changes, it ages out as too old after the backfill window.
+        LogCwlsMismatch(nodeId, observation.CwlsName, reporter.CwlsName, communityName, retryable: true, receivedAtMs);
+        return ObservationRefusal.CommunityCwlsMismatch;
+    }
+
+    private void LogCwlsMismatch(
+        string nodeId,
+        string? lineCwlsName,
+        string? relayCwlsName,
+        string communityName,
+        bool retryable,
+        long nowMs)
+    {
+        if (!ShouldLogCwlsMismatch($"observation:{nodeId}", nowMs))
+        {
+            return;
+        }
+
+        logger.LogWarning(
+            "Refused CWLS observation from node {NodeId}: line captured on {LineCwls}, relay watching {RelayCwls}, community CWLS {CommunityCwls}; {Disposition}. Further refusals for this node are logged at most every {IntervalMinutes} minutes.",
+            nodeId,
+            lineCwlsName ?? "(unnamed)",
+            relayCwlsName ?? "(nothing)",
+            communityName,
+            retryable
+                ? "the relay keeps the line and retries until it is too old (a manager can reset the community CWLS with /bridge configure)"
+                : "the line is dropped",
+            CwlsMismatchLogInterval.TotalMinutes);
     }
 
     private static async Task<ReporterContext> ReadReporterAsync(
@@ -413,13 +561,19 @@ public sealed partial class RelayStore
     }
 
     // The same line seen by another relay: same sender and content, a nearby game timestamp, a
-    // compatible world (a null world matches any), and not already matched by this reporter.
-    // That last rule is what keeps one person's quick identical repeats ("lol", "lol") apart:
-    // a relay's second "lol" can never match the line its own first "lol" created or matched.
+    // compatible world (a null world matches any), and not already reported by this relay under
+    // the same ID scheme. That last rule keeps one person's quick identical repeats ("lol", "lol")
+    // apart: a relay's second "lol" can never match the line its own first "lol" created or
+    // matched. It is per scheme because an upgraded relay re-reports lines it already reported
+    // under its old IDs (outbox replay, backfill). Within one scheme a relay's IDs are
+    // deterministic, so its re-report of a line is caught earlier as an exact replay and a genuine
+    // repeat always carries a new ID of the same scheme; a re-report under the other scheme must
+    // match the row its old report created, and can match it only once per scheme.
     private static async Task<string?> FindDuplicateObservationAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         string nodeId,
+        string reportId,
         string dedupeKey,
         string? worldKey,
         long observedAtMs,
@@ -438,7 +592,12 @@ public sealed partial class RelayStore
                   SELECT 1
                   FROM observation_reports r
                   WHERE r.observation_id = o.observation_id
-                    AND r.reporting_node_id = $nodeId)
+                    AND r.reporting_node_id = $nodeId
+                    AND (instr(r.report_id, $currentPrefix) = 1) = $isCurrent)
+              -- Rows from before report tracking have no report rows: the relay that inserted
+              -- one reported it under the ID scheme of the row's own ID.
+              AND NOT (o.reporting_node_id = $nodeId
+                       AND (instr(o.observation_id, $currentPrefix) > 0) = $isCurrent)
             ORDER BY ABS(o.observed_at_ms - $observedAt), o.observed_at_ms, o.received_at_ms
             LIMIT 1;
             """;
@@ -448,6 +607,10 @@ public sealed partial class RelayStore
         command.Parameters.AddWithValue("$worldKey", (object?)worldKey ?? DBNull.Value);
         command.Parameters.AddWithValue("$nodeId", nodeId);
         command.Parameters.AddWithValue("$observedAt", observedAtMs);
+        command.Parameters.AddWithValue("$currentPrefix", CurrentReportIdPrefix);
+        command.Parameters.AddWithValue(
+            "$isCurrent",
+            reportId.StartsWith(CurrentReportIdPrefix, StringComparison.Ordinal) ? 1 : 0);
         return await command.ExecuteScalarAsync(cancellationToken) as string;
     }
 
