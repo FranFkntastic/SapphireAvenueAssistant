@@ -396,6 +396,11 @@ public sealed partial class RelayStore
                     LogCwlsMismatch(nodeId, observation.CwlsName, null, communityName, retryable: true, receivedAtMs);
                     return ObservationRefusal.CommunityCwlsMismatch;
                 }
+
+                // Captured on the community CWLS, then the relay stopped watching (loading screen,
+                // logout) before the line reached the coordinator. It was seen; accept it rather
+                // than holding it until this relay captures again or leads.
+                return reporter.IsIdentified ? ObservationRefusal.None : ObservationRefusal.Unidentified;
             }
 
             // Relays before 0.5 send no CWLS name and only report while they lead. Keep accepting
