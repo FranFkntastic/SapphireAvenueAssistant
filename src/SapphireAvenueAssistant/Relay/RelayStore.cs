@@ -184,6 +184,7 @@ public sealed partial class RelayStore
             await EnsureColumnAsync(
                 connection, "outbound_messages", "reaction_clear_attempts", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
             await EnsureObservationReportSchemaAsync(connection, cancellationToken);
+            await EnsureRelayHealthSchemaAsync(connection, cancellationToken);
             await using (var reactionIndex = connection.CreateCommand())
             {
                 reactionIndex.CommandText = """
@@ -472,6 +473,7 @@ public sealed partial class RelayStore
                 }
             }
 
+            await DetectDuplicateInstanceAsync(connection, transaction, nodeId, instanceId, nowMs, cancellationToken);
             var hasIdentity = await HasNodeIdentityAsync(connection, transaction, nodeId, cancellationToken);
             effectiveCanSendToGame &= hasIdentity || allowLegacyHeartbeatWithoutCapability;
 
@@ -480,6 +482,11 @@ public sealed partial class RelayStore
             var communityCwlsName = await ReadCommunityCwlsNameAsync(connection, transaction, cancellationToken);
             var cwlsConflict = cwlsName is not null && communityCwlsName is not null &&
                 !string.Equals(cwlsName, communityCwlsName, StringComparison.Ordinal);
+            if (cwlsName is not null && string.Equals(cwlsName, communityCwlsName, StringComparison.Ordinal))
+            {
+                await RecordCaptureCoverageAsync(connection, transaction, nodeId, nowMs, cancellationToken);
+            }
+
             if (cwlsConflict)
             {
                 effectiveCanSendToGame = false;
@@ -1622,7 +1629,8 @@ public sealed partial class RelayStore
                 : $"Relay {(configuration.IsPaused ? "paused" : "running")} in <#{configuration.ChannelId}> for " +
                     (configuration.AllowedRoleId is null ? "everyone in the server" : $"<@&{configuration.AllowedRoleId}>") +
                     $". Preferred node: {(preferredDisplay is null ? "automatic" : RelayText.EscapeDiscordMarkdown(preferredDisplay))}." +
-                    $" CWLS: {(communityCwlsName is null ? "not reported yet" : RelayText.EscapeDiscordMarkdown(communityCwlsName))}.";
+                    $" CWLS: {(communityCwlsName is null ? "not reported yet" : RelayText.EscapeDiscordMarkdown(communityCwlsName))}." +
+                    $" {await ReadRelayHealthSummaryAsync(connection, transaction, nowMs, cancellationToken)}";
             return new BridgeManagementResult(true, false, false, response);
         }
 
