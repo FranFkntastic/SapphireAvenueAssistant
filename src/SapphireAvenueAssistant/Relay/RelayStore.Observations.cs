@@ -337,6 +337,11 @@ public sealed partial class RelayStore
             await InsertObservationReportAsync(
                 connection, transaction, nodeId, observation.ObservationId, canonicalId,
                 receivedAtMs, cancellationToken);
+            if (!isLinkLine && !isBotEcho)
+            {
+                await RecordLateRecoveryAsync(
+                    connection, transaction, nodeId, canonicalId, observedAtMs, receivedAtMs, cancellationToken);
+            }
 
             // Commands run once per deduplicated line: only the report that creates the line
             // reaches here, in the same transaction that records the command outcome.

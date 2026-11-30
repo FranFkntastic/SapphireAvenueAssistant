@@ -44,6 +44,7 @@ builder.Services.AddSingleton(services => new DiscordCommandRegistrationService(
     services.GetRequiredService<ILogger<DiscordCommandRegistrationService>>()));
 builder.Services.AddHostedService(services => services.GetRequiredService<DiscordCommandRegistrationService>());
 builder.Services.AddHostedService<DiscordInboundPublisher>();
+builder.Services.AddHostedService<RelayHealthMonitor>();
 builder.Services.AddSingleton<DiscordReactionWorker>();
 builder.Services.AddHostedService(services => services.GetRequiredService<DiscordReactionWorker>());
 builder.Services.AddHttpClient<IDiscordMemberAuthority, DiscordMemberAuthority>(client =>
